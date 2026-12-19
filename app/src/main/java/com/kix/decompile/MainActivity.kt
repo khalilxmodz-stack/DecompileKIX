@@ -641,7 +641,7 @@ private fun ProjectRow(project: ProjectEntry, onClick: () -> Unit) {
     ) {
         Row(Modifier.padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
             Box(Modifier.size(44.dp).clip(RoundedCornerShape(13.dp)).background(Sky.copy(alpha = 0.12f)), contentAlignment = Alignment.Center) {
-                androidx.compose.material3.Icon(Icons.Filled.InsertDriveFile, null, tint = Sky, modifier = Modifier.size(22.dp))
+                androidx.compose.material3.Icon(Icons.Filled.FilePresent, null, tint = Sky, modifier = Modifier.size(22.dp))
             }
             Spacer(Modifier.width(12.dp))
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
