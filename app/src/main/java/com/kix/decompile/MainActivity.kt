@@ -1,5 +1,6 @@
 package com.kix.decompile
 
+import android.content.ClipData
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
@@ -9,6 +10,7 @@ import android.provider.OpenableColumns
 import android.provider.Settings
 import android.widget.Toast
 import androidx.activity.ComponentActivity
+import androidx.core.content.FileProvider
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
@@ -643,6 +645,7 @@ private fun ProjectDetails(
     onBack: () -> Unit
 ) {
     val scope = rememberCoroutineScope()
+    val context = LocalContext.current
     var openedFile by remember(project.folderPath) { mutableStateOf<File?>(null) }
     var openedCode by remember(project.folderPath) { mutableStateOf("") }
 
@@ -819,12 +822,47 @@ private fun ProjectDetails(
                     }
                     StatusPill("READY", Mint)
                 }
+                Button(
+                    onClick = {
+                        scope.launch {
+                            try {
+                                val pack = withContext(Dispatchers.IO) {
+                                    AnalysisSharePack.create(File(project.folderPath))
+                                }
+                                val uri = FileProvider.getUriForFile(
+                                    context,
+                                    context.packageName + ".fileprovider",
+                                    pack
+                                )
+                                val sendIntent = Intent(Intent.ACTION_SEND).apply {
+                                    type = "application/zip"
+                                    putExtra(Intent.EXTRA_STREAM, uri)
+                                    clipData = ClipData.newUri(context.contentResolver, pack.name, uri)
+                                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                }
+                                context.startActivity(Intent.createChooser(sendIntent, "Share analysis pack"))
+                            } catch (error: Exception) {
+                                Toast.makeText(
+                                    context,
+                                    "Share pack failed: ${error.message ?: error.javaClass.simpleName}",
+                                    Toast.LENGTH_LONG
+                                ).show()
+                            }
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = ButtonDefaults.buttonColors(containerColor = Violet, contentColor = Ink)
+                ) {
+                    androidx.compose.material3.Icon(Icons.Filled.UploadFile, null)
+                    Spacer(Modifier.width(8.dp))
+                    Text("Create & share compact ZIP (ASM + C + reports)")
+                }
                 analysisFiles.forEach { report ->
                     Card(
                         colors = CardDefaults.cardColors(containerColor = Panel),
                         shape = RoundedCornerShape(12.dp),
                         modifier = Modifier.fillMaxWidth().clickable {
-                            if (report.extension.equals("asm", ignoreCase = true)) {
+                            if (report.extension.lowercase(Locale.ROOT) in setOf("asm", "c", "h")) {
                                 assemblyQuery = ""
                                 assemblyPage = 0
                                 loadAssemblyPage(report, 0, "")
@@ -931,6 +969,8 @@ private fun ProjectDetails(
                             Text(
                                 when {
                                     openedFile?.extension.equals("asm", ignoreCase = true) -> "ASSEMBLY VIEWER"
+                                    openedFile?.extension.equals("c", ignoreCase = true) -> "PSEUDO-C VIEWER"
+                                    openedFile?.extension.equals("h", ignoreCase = true) -> "C HEADER VIEWER"
                                     openedFile?.extension.equals("java", ignoreCase = true) -> "SOURCE PREVIEW"
                                     else -> "ANALYSIS PREVIEW"
                                 },
@@ -948,12 +988,12 @@ private fun ProjectDetails(
                         }) { Text("Close", color = Mint) }
                     }
 
-                    if (openedFile?.extension.equals("asm", ignoreCase = true)) {
+                    if (openedFile?.extension?.lowercase(Locale.ROOT) in setOf("asm", "c", "h")) {
                         OutlinedTextField(
                             value = assemblyQuery,
                             onValueChange = { assemblyQuery = it },
                             modifier = Modifier.fillMaxWidth(),
-                            label = { Text("Search address, instruction, register...") },
+                            label = { Text("Search address, instruction, register, C expression...") },
                             singleLine = true
                         )
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -975,7 +1015,7 @@ private fun ProjectDetails(
                         }
                         Text(
                             if (assemblyQuery.isBlank()) {
-                                "Page ${assemblyPage + 1} · ${assemblyTotalMatches} assembly lines"
+                                "Page ${assemblyPage + 1} · ${assemblyTotalMatches} code lines"
                             } else {
                                 "Page ${assemblyPage + 1} · ${assemblyTotalMatches} matching lines"
                             },
@@ -1073,7 +1113,7 @@ private fun listAnalysisReports(outputRoot: File): List<File> {
     return roots.flatMap { root ->
         if (!root.isDirectory) emptyList()
         else root.walkTopDown().filter {
-            it.isFile && it.extension.lowercase(Locale.ROOT) in setOf("txt", "asm")
+            it.isFile && it.extension.lowercase(Locale.ROOT) in setOf("txt", "asm", "c", "h")
         }.take(30).toList()
     }.take(60)
 }

@@ -574,6 +574,11 @@ object ElfAnalyzer {
                 }
             }
 
+            val pseudoCFile = File(outputDirectory, "disassembly-pseudocode.c")
+            val pseudoCCount = MipsPseudoCDecompiler.generate(
+                assemblyFile, pseudoCFile, if (machine == 8 || is64) 64 else 32
+            )
+
             val summary = buildString {
                 appendLine("DecompileKIX · CAPSTONE DISASSEMBLY")
                 appendLine("==================================")
@@ -596,6 +601,7 @@ object ElfAnalyzer {
                 appendLine("Raw/unknown data rows: $rawRows")
                 appendLine("Safety limit reached: $wasLimited")
                 appendLine("Assembly: ${assemblyFile.absolutePath}")
+                appendLine("Pseudo-C: ${pseudoCFile.absolutePath} ($pseudoCCount translated rows)")
                 if (machine == 8) {
                     appendLine()
                     appendLine("PS2 R5900 compatibility")
@@ -605,7 +611,7 @@ object ElfAnalyzer {
                 }
             }
             summaryFile.writeText(summary, Charsets.UTF_8)
-            return "PS2 Assembly complete: $instructionRows instructions ($mmiRows MMI, $vuMacroRows VU0 macro), $rawRows unknown/data rows, $totalBytes bytes. Saved to output/elf/disassembly.asm."
+            return "MIPS/PS2 Assembly complete: $instructionRows instructions, $pseudoCCount pseudo-C rows. Saved to output/elf/."
         }
     }
 
