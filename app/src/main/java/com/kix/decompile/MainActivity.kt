@@ -239,23 +239,38 @@ private fun DecompileKixApp(
         if (isDecompiling) return
         scope.launch {
             isDecompiling = true
-            analysisMessage = "JADX is loading the file and preparing decompilation..."
+            analysisMessage = "Preparing the on-device analysis engine..."
             try {
-                val report = withContext(Dispatchers.IO) {
+                val resultMessage = withContext(Dispatchers.IO) {
                     val inputDirectory = File(project.folderPath, "input")
                     val inputFile = inputDirectory.listFiles()?.firstOrNull { it.isFile }
                     if (inputFile == null) {
-                        DecompileReport(false, "The imported input file is missing.")
+                        "Analysis failed: the imported input file is missing."
                     } else {
-                        JadxEngine.decompile(inputFile, File(project.folderPath, "output"))
+                        val outputRoot = File(project.folderPath, "output")
+                        val extension = project.extension.uppercase(Locale.ROOT)
+                        when {
+                            extension in setOf("ISO", "IMG", "MDF", "NRG") ||
+                                (extension == "BIN" && Iso9660Engine.supports(inputFile)) ->
+                                Iso9660Engine.inspectAndExtract(inputFile, File(outputRoot, "iso9660"))
+
+                            extension in setOf("ELF", "SO", "IRX", "PRX", "O") ||
+                                (extension == "BIN" && ElfAnalyzer.supports(inputFile)) ->
+                                ElfAnalyzer.analyze(inputFile, File(outputRoot, "elf"))
+
+                            extension in setOf("APK", "DEX", "AAB", "APKS", "XAPK", "JAR", "ZIP") ->
+                                JadxEngine.decompile(inputFile, outputRoot).message
+
+                            else -> "No matching engine found for .$extension. The original file is still محفوظ."
+                        }
                     }
                 }
-                analysisMessage = report.message
+                analysisMessage = resultMessage
                 projectRefreshToken++
                 projects = withContext(Dispatchers.IO) { readProjects(storagePath) }
-                Toast.makeText(context, report.message, Toast.LENGTH_LONG).show()
+                Toast.makeText(context, resultMessage, Toast.LENGTH_LONG).show()
             } catch (error: Exception) {
-                analysisMessage = "Decompilation failed: ${error.message ?: error.javaClass.simpleName}"
+                analysisMessage = "Analysis failed: ${error.message ?: error.javaClass.simpleName}"
                 Toast.makeText(context, analysisMessage, Toast.LENGTH_LONG).show()
             } finally {
                 isDecompiling = false
@@ -531,11 +546,23 @@ private fun ProjectDetails(
     val scope = rememberCoroutineScope()
     var openedFile by remember(project.folderPath) { mutableStateOf<File?>(null) }
     var openedCode by remember(project.folderPath) { mutableStateOf("") }
-    val canDecompile = remember(project.extension) {
-        project.extension.uppercase(Locale.ROOT) in setOf("APK", "DEX", "AAB", "APKS", "XAPK", "JAR", "ZIP")
+    val extension = project.extension.uppercase(Locale.ROOT)
+    val importedInput = remember(project.folderPath) {
+        File(project.folderPath, "input").listFiles()?.firstOrNull { it.isFile }
     }
+    val canDecompile = extension in setOf("APK", "DEX", "AAB", "APKS", "XAPK", "JAR", "ZIP")
+    val canAnalyzeIso = extension in setOf("ISO", "IMG", "MDF", "NRG") ||
+        (extension == "BIN" && importedInput?.let { Iso9660Engine.supports(it) } == true)
+    val canAnalyzeElf = extension in setOf("ELF", "SO", "IRX", "PRX", "O") ||
+        (extension == "BIN" && importedInput?.let { ElfAnalyzer.supports(it) } == true)
     val sourceFiles = remember(project.folderPath, refreshToken) {
         listSourceFiles(File(project.folderPath, "output/jadx/sources"))
+    }
+    val analysisFiles = remember(project.folderPath, refreshToken) {
+        listAnalysisReports(File(project.folderPath, "output"))
+    }
+    val extractedFiles = remember(project.folderPath, refreshToken) {
+        listExtractedFiles(File(project.folderPath, "output/iso9660/files"))
     }
 
     Column(
@@ -566,52 +593,112 @@ private fun ProjectDetails(
         DetailLine("Project folder", project.folderPath)
 
         if (canDecompile) {
-            Card(colors = CardDefaults.cardColors(containerColor = PanelRaised), shape = RoundedCornerShape(18.dp)) {
-                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        androidx.compose.material3.Icon(Icons.Filled.Code, null, tint = Mint)
-                        Spacer(Modifier.width(8.dp))
-                        Text("JADX · DEX to Java", color = White, fontWeight = FontWeight.Bold)
-                        Spacer(Modifier.weight(1f))
-                        StatusPill("ON DEVICE", Mint)
+            EngineActionCard(
+                title = "JADX · DEX to Java",
+                description = "Decompile APK / DEX bytecode into approximate Java source and extract readable resources. The original input remains untouched.",
+                buttonText = if (sourceFiles.isEmpty()) "Decompile to Java" else "Run decompiler again",
+                busyText = "Decompiling...",
+                busy = isDecompiling,
+                tint = Mint,
+                onClick = onDecompile
+            )
+        }
+        if (canAnalyzeIso) {
+            EngineActionCard(
+                title = "ISO 9660 · Disc inspector",
+                description = "Read the volume descriptor and directory tree, identify SYSTEM.CNF / BOOT2 metadata, detect IRX modules, and extract disc files without overwriting existing files.",
+                buttonText = "Inspect & extract ISO",
+                busyText = "Scanning disc image...",
+                busy = isDecompiling,
+                tint = Violet,
+                onClick = onDecompile
+            )
+        }
+        if (canAnalyzeElf) {
+            EngineActionCard(
+                title = "ELF · Native analyzer",
+                description = "Parse ELF32 / ELF64 headers, architecture, load segments, sections, symbol tables, CRC-32, PS2-style CRC and embedded IRX / console-path references.",
+                buttonText = "Analyze ELF file",
+                busyText = "Analyzing ELF...",
+                busy = isDecompiling,
+                tint = Sky,
+                onClick = onDecompile
+            )
+        }
+        if (!canDecompile && !canAnalyzeIso && !canAnalyzeElf) {
+            Card(colors = CardDefaults.cardColors(containerColor = Panel), shape = RoundedCornerShape(18.dp)) {
+                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(7.dp)) {
+                    Text("File imported safely", color = White, fontWeight = FontWeight.Bold)
+                    Text("There is no analyzer registered for .$extension yet. The original file remains in this project's input folder.", color = Muted, fontSize = 12.sp, lineHeight = 18.sp)
+                }
+            }
+        }
+        if (analysisMessage.isNotBlank()) {
+            Text(
+                analysisMessage,
+                color = if (analysisMessage.startsWith("Analysis failed") || analysisMessage.startsWith("JADX failed") || analysisMessage.startsWith("Decompilation failed")) Amber else Mint,
+                fontSize = 11.sp,
+                lineHeight = 17.sp
+            )
+        }
+
+        if (analysisFiles.isNotEmpty()) {
+            Column(verticalArrangement = Arrangement.spacedBy(9.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text("Analysis reports", color = White, fontSize = 17.sp, fontWeight = FontWeight.Bold)
+                        Text("${analysisFiles.size} reports · output/", color = Muted, fontSize = 10.sp)
                     }
-                    Text(
-                        "Decompile APK / DEX bytecode into approximate Java source and extract readable resources. Original input remains untouched.",
-                        color = Muted,
-                        fontSize = 12.sp,
-                        lineHeight = 18.sp
-                    )
-                    Button(
-                        onClick = onDecompile,
-                        enabled = !isDecompiling,
-                        modifier = Modifier.fillMaxWidth().height(50.dp),
-                        shape = RoundedCornerShape(14.dp),
-                        colors = ButtonDefaults.buttonColors(containerColor = Mint, contentColor = Ink)
-                    ) {
-                        if (isDecompiling) {
-                            androidx.compose.material3.CircularProgressIndicator(
-                                modifier = Modifier.size(18.dp),
-                                color = Ink,
-                                strokeWidth = 2.dp
-                            )
-                            Spacer(Modifier.width(9.dp))
-                            Text("Decompiling...", fontWeight = FontWeight.Bold)
-                        } else {
-                            androidx.compose.material3.Icon(Icons.Filled.Code, null)
-                            Spacer(Modifier.width(9.dp))
-                            Text(if (sourceFiles.isEmpty()) "Decompile to Java" else "Run decompiler again", fontWeight = FontWeight.Bold)
+                    StatusPill("READY", Mint)
+                }
+                analysisFiles.forEach { report ->
+                    Card(
+                        colors = CardDefaults.cardColors(containerColor = Panel),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.fillMaxWidth().clickable {
+                            scope.launch {
+                                val content = withContext(Dispatchers.IO) {
+                                    runCatching { report.readText().take(32000) }
+                                        .getOrElse { "Unable to read report: ${it.message}" }
+                                }
+                                openedFile = report
+                                openedCode = content
+                            }
                         }
-                    }
-                    if (analysisMessage.isNotBlank()) {
-                        Text(analysisMessage, color = if (analysisMessage.startsWith("JADX failed") || analysisMessage.startsWith("Decompilation failed")) Amber else Mint, fontSize = 11.sp, lineHeight = 17.sp)
+                    ) {
+                        Row(Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                            androidx.compose.material3.Icon(Icons.Filled.Info, null, tint = Sky, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(10.dp))
+                            Column(Modifier.weight(1f)) {
+                                Text(report.name, color = White, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                                Text(report.parentFile?.name ?: "output", color = Muted, fontSize = 9.sp)
+                            }
+                            androidx.compose.material3.Icon(Icons.Filled.ChevronRight, null, tint = Muted)
+                        }
                     }
                 }
             }
-        } else {
-            Card(colors = CardDefaults.cardColors(containerColor = Panel), shape = RoundedCornerShape(18.dp)) {
-                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(7.dp)) {
-                    Text("No decompiler for this format yet", color = White, fontWeight = FontWeight.Bold)
-                    Text("This file is stored safely. The current on-device decompiler is for APK, DEX, AAB, APKS, XAPK, JAR and ZIP inputs.", color = Muted, fontSize = 12.sp, lineHeight = 18.sp)
+        }
+
+        if (extractedFiles.isNotEmpty()) {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("Extracted disc files", color = White, fontSize = 17.sp, fontWeight = FontWeight.Bold)
+                Text("${extractedFiles.size} visible files · output/iso9660/files", color = Muted, fontSize = 10.sp)
+                extractedFiles.take(100).forEach { extracted ->
+                    Row(Modifier.fillMaxWidth().padding(vertical = 2.dp), verticalAlignment = Alignment.CenterVertically) {
+                        androidx.compose.material3.Icon(Icons.Filled.FilePresent, null, tint = Violet, modifier = Modifier.size(15.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            extracted.relativeTo(File(project.folderPath, "output/iso9660/files")).path,
+                            color = Muted,
+                            fontSize = 10.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+                if (extractedFiles.size > 100) {
+                    Text("Showing the first 100 files. All extracted files remain in the project folder.", color = Muted, fontSize = 10.sp)
                 }
             }
         }
@@ -667,7 +754,7 @@ private fun ProjectDetails(
                 Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Column(Modifier.weight(1f)) {
-                            Text("SOURCE PREVIEW", color = Mint, fontSize = 9.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.sp)
+                            Text(if (openedFile?.extension.equals("java", ignoreCase = true)) "SOURCE PREVIEW" else "ANALYSIS PREVIEW", color = Mint, fontSize = 9.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.sp)
                             Text(openedFile?.name ?: "", color = White, fontSize = 12.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         }
                         TextButton(onClick = { openedFile = null; openedCode = "" }) { Text("Close", color = Mint) }
@@ -702,12 +789,72 @@ private fun ProjectDetails(
     }
 }
 
+private fun listAnalysisReports(outputRoot: File): List<File> {
+    val roots = listOf(File(outputRoot, "iso9660"), File(outputRoot, "elf"))
+    return roots.flatMap { root ->
+        if (!root.isDirectory) emptyList()
+        else root.walkTopDown().filter {
+            it.isFile && it.extension.equals("txt", ignoreCase = true)
+        }.take(30).toList()
+    }.take(60)
+}
+
+private fun listExtractedFiles(root: File): List<File> {
+    if (!root.isDirectory) return emptyList()
+    return root.walkTopDown().filter { it.isFile }.take(1000).toList()
+}
+
 private fun listSourceFiles(sourceRoot: File): List<File> {
     if (!sourceRoot.isDirectory) return emptyList()
     return sourceRoot.walkTopDown()
         .filter { it.isFile && it.extension.equals("java", ignoreCase = true) }
         .take(5000)
         .toList()
+}
+
+@Composable
+private fun EngineActionCard(
+    title: String,
+    description: String,
+    buttonText: String,
+    busyText: String,
+    busy: Boolean,
+    tint: Color,
+    onClick: () -> Unit
+) {
+    Card(colors = CardDefaults.cardColors(containerColor = PanelRaised), shape = RoundedCornerShape(18.dp)) {
+        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                androidx.compose.material3.Icon(Icons.Filled.Build, null, tint = tint)
+                Spacer(Modifier.width(8.dp))
+                Text(title, color = White, fontWeight = FontWeight.Bold)
+                Spacer(Modifier.weight(1f))
+                StatusPill("ON DEVICE", tint)
+            }
+            Text(description, color = Muted, fontSize = 12.sp, lineHeight = 18.sp)
+            Button(
+                onClick = onClick,
+                enabled = !busy,
+                modifier = Modifier.fillMaxWidth().height(50.dp),
+                shape = RoundedCornerShape(14.dp),
+                colors = ButtonDefaults.buttonColors(containerColor = tint, contentColor = Ink)
+            ) {
+                if (busy) {
+                    androidx.compose.material3.CircularProgressIndicator(
+                        modifier = Modifier.size(18.dp),
+                        color = Ink,
+                        strokeWidth = 2.dp
+                    )
+                    Spacer(Modifier.width(9.dp))
+                    Text(busyText, fontWeight = FontWeight.Bold)
+                } else {
+                    androidx.compose.material3.Icon(Icons.Filled.Build, null)
+                    Spacer(Modifier.width(9.dp))
+                    Text(buttonText, fontWeight = FontWeight.Bold)
+                }
+            }
+        }
+    }
 }
 
 @Composable
@@ -718,14 +865,14 @@ private fun ToolsScreen() {
     ) {
         PageHeading("Analysis tools", "A modular toolbox for different binary formats.")
         ToolCard(Icons.Filled.Android, "APK / DEX", "JADX: Java source and Android resource decompilation", "ACTIVE · ON DEVICE", Mint)
-        ToolCard(Icons.Filled.Memory, "ELF / Native", "ELF metadata, symbols and machine-code analysis", "NEXT ENGINE", Sky)
-        ToolCard(Icons.Filled.DiscFull, "ISO / Disk image", "ISO 9660 filesystem inspection and extraction", "NEXT ENGINE", Violet)
+        ToolCard(Icons.Filled.Memory, "ELF / Native", "ELF32/64 headers, segments, sections, symbols, CRC and console references", "ACTIVE · ON DEVICE", Sky)
+        ToolCard(Icons.Filled.DiscFull, "ISO / Disk image", "ISO 9660 tree, SYSTEM.CNF boot metadata, IRX inventory and extraction", "ACTIVE · ON DEVICE", Violet)
         ToolCard(Icons.Filled.Archive, "Archives & data", "ZIP inspection and structured file extraction", "BASIC IMPORT", Amber)
         Card(colors = CardDefaults.cardColors(containerColor = Panel), shape = RoundedCornerShape(16.dp)) {
             Row(Modifier.padding(15.dp), verticalAlignment = Alignment.CenterVertically) {
                 androidx.compose.material3.Icon(Icons.Filled.Info, null, tint = Muted)
                 Spacer(Modifier.width(10.dp))
-                Text("JADX runs locally with one worker thread to limit memory use. Native ELF decompilation and ISO filesystem extraction are separate engine tasks.", color = Muted, fontSize = 11.sp, lineHeight = 17.sp)
+                Text("All three engines run on-device. ISO extraction streams file data without loading the whole image; ELF parsing supports both classes and byte orders. Instruction disassembly and C/C++ reconstruction are not included yet.", color = Muted, fontSize = 11.sp, lineHeight = 17.sp)
             }
         }
     }
@@ -761,7 +908,7 @@ private fun SettingsScreen(storageReady: Boolean, storagePath: String, onRequest
         Card(colors = CardDefaults.cardColors(containerColor = Panel), shape = RoundedCornerShape(18.dp)) {
             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text("About DecompileKIX", color = White, fontWeight = FontWeight.Bold)
-                Text("Version 0.2.0 • Android workspace", color = Muted, fontSize = 12.sp)
+                Text("Version 0.3.0 • Android workspace", color = Muted, fontSize = 12.sp)
                 Text("Built for local file inspection and reverse-engineering workflows.", color = Muted, fontSize = 12.sp, lineHeight = 18.sp)
             }
         }
