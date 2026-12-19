@@ -422,6 +422,10 @@ object ElfAnalyzer {
             var totalBytes = 0L
             var instructionRows = 0L
             var rawRows = 0L
+            var r5900Rows = 0L
+            var capstoneRows = 0L
+            var mmiRows = 0L
+            var vuMacroRows = 0L
             var wasLimited = false
 
             assemblyFile.bufferedWriter(Charsets.UTF_8).use { writer ->
@@ -460,39 +464,103 @@ object ElfAnalyzer {
                         if (amount <= 0) break
 
                         val block = readAt(raf, range.fileOffset + segmentOffset, amount)
+                        val blockAddress = range.virtualAddress + segmentOffset
                         val decoded = NativeCapstone.disassemble(
                             bytes = block,
-                            address = range.virtualAddress + segmentOffset,
+                            address = blockAddress,
                             architecture = architecture,
                             mode = mode,
                             maxInstructions = 70000
                         )
+                        data class CapstoneLine(
+                            val bytes: String,
+                            val mnemonic: String,
+                            val operands: String,
+                            val instruction: Boolean
+                        )
+                        val capstoneByAddress = HashMap<Long, CapstoneLine>()
                         for (line in decoded.lineSequence()) {
-                            if (line.isBlank()) continue
-                            if (line.startsWith("#")) {
-                                writer.appendLine("; $line")
-                                continue
-                            }
+                            if (line.isBlank() || line.startsWith("#")) continue
                             val fields = line.split('\t', limit = 6)
-                            if (fields.size < 6) {
-                                writer.appendLine("; $line")
-                                continue
-                            }
-                            val address = fields[0]
-                            val bytes = fields[1]
-                            val mnemonic = fields[2]
-                            val operands = fields[3]
-                            val kind = fields[4]
-                            writer.append(address)
+                            if (fields.size < 6) continue
+                            val address = runCatching {
+                                java.lang.Long.parseUnsignedLong(fields[0].removePrefix("0x"), 16)
+                            }.getOrNull() ?: continue
+                            capstoneByAddress[address] = CapstoneLine(
+                                fields[1], fields[2], fields[3], fields[4] == "INSN"
+                            )
+                        }
+
+                        fun emitRow(address: Long, bytes: String, mnemonic: String, operands: String, instruction: Boolean, suffix: String = "") {
+                            writer.append("0x")
+                                .append(java.lang.Long.toHexString(address).uppercase(Locale.ROOT).padStart(16, '0'))
                                 .append("  ")
                                 .append(bytes.padEnd(24))
                                 .append("  ")
                                 .append(mnemonic.padEnd(10))
                                 .append(' ')
                                 .append(operands)
-                            if (kind != "INSN") writer.append(" ; DATA / unsupported")
+                            if (!instruction) writer.append(" ; DATA / unsupported")
+                            if (suffix.isNotBlank()) writer.append(" ; ").append(suffix)
                             writer.newLine()
-                            if (kind == "INSN") instructionRows++ else rawRows++
+                            if (instruction) instructionRows++ else rawRows++
+                        }
+
+                        if (machine == 8) {
+                            var cursor = 0
+                            while (cursor + 4 <= block.size) {
+                                val address = blockAddress + cursor
+                                val word = u32(block, cursor, littleEndian).toInt()
+                                val majorOpcode = word ushr 26
+                                val cop2Rs = word ushr 21 and 31
+                                val bytes = block.copyOfRange(cursor, cursor + 4).joinToString(" ") {
+                                    String.format(Locale.ROOT, "%02X", it.toInt() and 0xff)
+                                }
+                                val ps2Text = R5900Decoder.decode(word, address)
+                                val isPs2Extension = majorOpcode == 0x1C ||
+                                    (majorOpcode == 0x12 && cop2Rs >= 0x10)
+                                when {
+                                    ps2Text != null -> {
+                                        val mnemonic = ps2Text.substringBefore(' ').trim()
+                                        val operands = ps2Text.substringAfter(' ', "").trim()
+                                        emitRow(address, bytes, mnemonic, operands, true)
+                                        r5900Rows++
+                                        if (majorOpcode == 0x1C) mmiRows++
+                                        if (majorOpcode == 0x12 && cop2Rs >= 0x10) vuMacroRows++
+                                    }
+                                    isPs2Extension -> {
+                                        val raw = String.format(Locale.ROOT, "0x%08X", word.toLong() and 0xffffffffL)
+                                        emitRow(address, bytes, ".word", raw, false, "unknown R5900/MMI/VU0 encoding")
+                                    }
+                                    else -> {
+                                        val capstone = capstoneByAddress[address]
+                                        if (capstone != null && capstone.instruction) {
+                                            emitRow(address, bytes, capstone.mnemonic, capstone.operands, true)
+                                            capstoneRows++
+                                        } else {
+                                            val raw = String.format(Locale.ROOT, "0x%08X", word.toLong() and 0xffffffffL)
+                                            emitRow(address, bytes, ".word", raw, false)
+                                        }
+                                    }
+                                }
+                                cursor += 4
+                            }
+                            while (cursor < block.size) {
+                                val address = blockAddress + cursor
+                                val byteValue = block[cursor].toInt() and 0xff
+                                val byteText = String.format(Locale.ROOT, "%02X", byteValue)
+                                emitRow(
+                                    address, byteText, ".byte",
+                                    String.format(Locale.ROOT, "0x%02X", byteValue),
+                                    false
+                                )
+                                cursor++
+                            }
+                        } else {
+                            // Non-MIPS architecture fallback (kept for future backend expansion).
+                            for ((address, line) in capstoneByAddress) {
+                                emitRow(address, line.bytes, line.mnemonic, line.operands, line.instruction)
+                            }
                         }
 
                         segmentOffset += amount.toLong()
@@ -512,7 +580,7 @@ object ElfAnalyzer {
                 appendLine("Input: ${input.name}")
                 appendLine("Engine: Capstone ${NativeCapstone.version()}")
                 appendLine("Architecture: $architectureName")
-                appendLine("Mode: ${if (machine == 8) "MIPS III baseline (PS2-oriented)" else "ELF machine auto-detected"}")
+                appendLine("Mode: PS2 Emotion Engine R5900 + Capstone MIPS III fallback")
                 appendLine("Endianness: ${if (littleEndian) "Little-endian" else "Big-endian"}")
                 appendLine("Entry point: 0x${hex(entryPoint, if (is64) 16 else 8)}")
                 appendLine("Executable regions: ${ranges.size}")
@@ -521,19 +589,23 @@ object ElfAnalyzer {
                 }
                 appendLine("Disassembled bytes: $totalBytes")
                 appendLine("Decoded instructions: $instructionRows")
+                appendLine("R5900 decoder rows: $r5900Rows")
+                appendLine("Capstone baseline fallback rows: $capstoneRows")
+                appendLine("MMI-family rows: $mmiRows")
+                appendLine("VU0 macro-mode rows: $vuMacroRows")
                 appendLine("Raw/unknown data rows: $rawRows")
                 appendLine("Safety limit reached: $wasLimited")
                 appendLine("Assembly: ${assemblyFile.absolutePath}")
                 if (machine == 8) {
                     appendLine()
                     appendLine("PS2 R5900 compatibility")
-                    appendLine("- Standard MIPS III instructions are passed to Capstone in little-endian mode for typical PS2 ELF files.")
-                    appendLine("- Unrecognized words are kept as .word and annotated as possible MMI or COP2/VU instructions.")
-                    appendLine("- This preserves bytes and addresses, but is not a complete replacement for a dedicated Emotion Engine/R5900 decoder.")
+                    appendLine("- The PS2-specific R5900 decoder covers standard EE instructions, LQ/SQ, MMI/MMI0-3, HI1/LO1, COP0/COP1 and VU0 macro-mode encodings.")
+                    appendLine("- Capstone handles remaining generic MIPS baseline instructions; undecoded PS2-specific words remain as .word.")
+                    appendLine("- VU0 microprogram extraction and separate 64-bit VU microcode listings are not part of this ELF code pass.")
                 }
             }
             summaryFile.writeText(summary, Charsets.UTF_8)
-            return "Capstone disassembly complete: $instructionRows instructions, $rawRows raw/unknown rows, $totalBytes bytes. Saved to output/elf/disassembly.asm."
+            return "PS2 Assembly complete: $instructionRows instructions ($mmiRows MMI, $vuMacroRows VU0 macro), $rawRows unknown/data rows, $totalBytes bytes. Saved to output/elf/disassembly.asm."
         }
     }
 

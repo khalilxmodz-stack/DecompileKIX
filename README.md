@@ -2,7 +2,7 @@
 
 DecompileKIX is an Android reverse-engineering workspace. Each imported file gets an isolated project, the original is preserved in `input/`, and analysis engines write output under `output/`.
 
-## Current features (0.4.1)
+## Current features (0.5.0)
 
 - Modern dark Jetpack Compose interface and Android document-picker import.
 - Isolated project folder and persistent metadata for each imported file.
@@ -10,30 +10,40 @@ DecompileKIX is an Android reverse-engineering workspace. Each imported file get
 - On-device JADX decompilation for APK, DEX, AAB, APKS, XAPK, JAR and ZIP.
 - ISO 9660 inspection and extraction, including SYSTEM.CNF / BOOT2 and IRX inventory.
 - ELF32 / ELF64 metadata, segments, sections, symbols and CRC analysis.
-- **Capstone native MIPS disassembler** for PlayStation 2 / Emotion Engine ELF executable regions.
+- **Capstone native MIPS backend + dedicated R5900 decoder** for PlayStation 2 / Emotion Engine ELF executable regions.
 - Compact Capstone MIPS libraries are built for `armeabi-v7a` and `arm64-v8a` (these are app CPU ABIs, not the ELF target architecture).
 
 Workspace: `/storage/emulated/0/decompileKIX/FILES/`.
 
 ## Capstone Assembly disassembler
 
-The project builds the official Capstone engine from the pinned upstream tag **6.0.0-Alpha11** using Android NDK and CMake. The native build enables only Capstone's MIPS backend  to keep the downloaded APK compact. A small JNI bridge exposes the C API to Kotlin. Capstone is built as a static library and linked into the app's `libkixcapstone.so`; no network access is required at runtime.
+The project builds the official Capstone engine from the pinned upstream tag **6.0.0-Alpha11** using Android NDK and CMake. Only Capstone's MIPS backend is enabled. A JNI bridge exposes the engine to Kotlin, and Capstone is linked into `libkixcapstone.so`; no network access is required at runtime. For PS2 ELF files, a dedicated R5900 decoder is layered over Capstone because generic MIPS decoding does not cover all Emotion Engine instructions.
 
 For a MIPS ELF / SO / IRX / PRX project, select **Disassemble to Assembly**. The in-app Assembly viewer supports full-file text search and paginated reading (250 rows per page), so large listings are not truncated to the small report preview. The Capstone button appears only for ELF files whose `e_machine` is MIPS (EM_MIPS). Non-MIPS ELF files still receive their normal metadata report. The engine:
 
 - Reads ELF program headers and selects executable `PT_LOAD` segments (`PF_X`).
 - Falls back to executable `SHF_EXECINSTR` sections if executable load segments are unavailable.
 - Detects ELF class and endianness, then selects Capstone MIPS III with the matching byte order.
+- Uses the R5900 decoder for PS2-specific opcodes, and Capstone as the baseline fallback for standard MIPS instructions.
 - Emits instruction addresses, original bytes, mnemonic and operands.
-- Preserves unknown instructions / data as `.word` on MIPS or `.byte` on other architectures instead of silently dropping those bytes.
+- Preserves unknown/data encodings as `.word` rather than silently dropping or guessing instructions.
 - Processes executable bytes in 64 KiB chunks and caps a single listing at 16 MiB to bound memory and processing time.
 - Writes `output/elf/disassembly.asm` and `output/elf/disassembly-summary.txt`.
 
 ### PlayStation 2 / Emotion Engine focus
 
-For ELF machine MIPS (EM_MIPS), DecompileKIX selects Capstone's MIPS III mode with the ELF's endianness. This is the generic MIPS baseline used to decode standard MIPS III instructions found in PS2-era executables.
+For ELF machine MIPS (EM_MIPS), DecompileKIX combines the Capstone MIPS III backend with a PS2-aware R5900 instruction decoder. The R5900 decoder covers:
 
-The PS2 Emotion Engine R5900 also has custom multimedia (MMI) and COP2 / Vector Unit instruction encodings. These are not all part of generic MIPS III. When Capstone cannot decode such a word, DecompileKIX keeps the exact 32-bit word in the listing as `.word` and labels possible MMI / COP2-VU encodings. This release is therefore a focused MIPS/PS2 Assembly viewer, but it is **not yet a complete R5900-specific decoder for every MMI/VU opcode**. It does not execute code, rebuild a game, or turn Assembly into original C/C++ source.
+- Core MIPS III instructions and PS2-specific LQ/SQ operations.
+- MMI, MMI0, MMI1, MMI2 and MMI3 packed integer operations.
+- Secondary HI1/LO1 arithmetic and transfer instructions.
+- PS2 COP0 and single-precision COP1 operations.
+- COP2 transfers and VU0 macro-mode instructions, including upper/lower arithmetic, integer, branch and conversion forms.
+- Branch and jump target calculation, register names, immediate values and VU lane suffixes.
+
+The instruction tables and decoding approach are adapted from [vs-sr-dev/ps2kit](https://github.com/vs-sr-dev/ps2kit) (MIT). That upstream project documents a comparison of its R5900 output against Ghidra over 307,646 instructions from one game; DecompileKIX has not yet run that same independent comparison on-device.
+
+**Not included yet:** standalone VU0/VU1 microprogram extraction from VIF/DMA streams and separate 64-bit VU microcode listings. This decoder covers VU0 macro-mode instructions embedded in the EE ELF code. Unknown/reserved encodings remain as raw `.word` entries. It does not execute code, rebuild a game, or convert machine code into original C/C++ source.
 
 ### Output example
 
@@ -68,6 +78,7 @@ The ELF parser supports ELF32 / ELF64 and both byte orders. It parses load segme
 - Android NDK 27.2.12479018
 - CMake 3.22.1
 - Capstone 6.0.0-Alpha11 (pinned upstream tag; MIPS backend enabled)
+- PS2 R5900 decode tables adapted from ps2kit (MIT)
 - Jetpack Compose + JNI
 
 GitHub Actions installs the required NDK/CMake versions, builds ARM32 and ARM64 ABIs, assembles the debug APK and uploads `DecompileKIX-debug`.
@@ -82,5 +93,6 @@ On Android 11 or newer, the app asks the user to enable **All files access** bef
 - [JADX](https://github.com/skylot/jadx), Apache-2.0.
 - [JADX Android library example](https://github.com/jadx-decompiler/jadx-lib-android-example).
 - [Jakeschincariol/console-skill](https://github.com/Jakeschincariol/console-skill), used as a workflow / format-analysis reference for ISO 9660 and ELF.
+- [vs-sr-dev/ps2kit](https://github.com/vs-sr-dev/ps2kit), MIT-licensed R5900 and VU0 macro instruction tables adapted for PS2-specific decoding.
 
 No game ISO, ELF, BIOS, commercial game data or third-party APK sample is bundled in this repository.

@@ -1054,7 +1054,7 @@ private fun ToolsScreen() {
     ) {
         PageHeading("Analysis tools", "A modular toolbox for different binary formats.")
         ToolCard(Icons.Filled.Android, "APK / DEX", "JADX: Java source and Android resource decompilation", "ACTIVE · ON DEVICE", Mint)
-        ToolCard(Icons.Filled.Memory, "ELF / Native", "ELF metadata analysis + compact Capstone MIPS III Assembly backend for PS2", "ACTIVE · ON DEVICE", Sky)
+        ToolCard(Icons.Filled.Memory, "ELF / Native", "PS2 R5900 Assembly: MIPS III + MMI/MMI0-3 + COP2/VU0 Macro with Capstone fallback", "ACTIVE · ON DEVICE", Sky)
         ToolCard(Icons.Filled.DiscFull, "ISO / Disk image", "ISO 9660 tree, SYSTEM.CNF boot metadata, IRX inventory and extraction", "ACTIVE · ON DEVICE", Violet)
         ToolCard(Icons.Filled.Archive, "Archives & data", "ZIP inspection and structured file extraction", "BASIC IMPORT", Amber)
         Card(colors = CardDefaults.cardColors(containerColor = Panel), shape = RoundedCornerShape(16.dp)) {
@@ -1097,7 +1097,7 @@ private fun SettingsScreen(storageReady: Boolean, storagePath: String, onRequest
         Card(colors = CardDefaults.cardColors(containerColor = Panel), shape = RoundedCornerShape(18.dp)) {
             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text("About DecompileKIX", color = White, fontWeight = FontWeight.Bold)
-                Text("Version 0.4.0 • Android workspace", color = Muted, fontSize = 12.sp)
+                Text("Version 0.5.0 • Android workspace", color = Muted, fontSize = 12.sp)
                 Text("Built for local file inspection and reverse-engineering workflows.", color = Muted, fontSize = 12.sp, lineHeight = 18.sp)
             }
         }
