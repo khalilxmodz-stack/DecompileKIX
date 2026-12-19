@@ -106,11 +106,11 @@ internal object Ps2VuMicroAnalyzer {
                 val name = "vu-micro-%03d".format(Locale.ROOT, index + 1)
                 FileOutputStream(File(output, "$name.bin")).use { it.write(candidate.data) }
                 writer.appendLine("; ===== $name =====")
-                writer.appendLine("; Source: §{candidate.source.name}")
-                writer.appendLine("; VIF command offset: 0x§{hex(candidate.commandOffset)}")
-                writer.appendLine("; Payload offset: 0x§{hex(candidate.dataOffset)}")
-                writer.appendLine("; VU instruction address: 0x§{candidate.address.toString(16).uppercase(Locale.ROOT)}")
-                writer.appendLine("; Instruction pairs: §{candidate.count}; plausibility score: §{candidate.score}%")
+                writer.appendLine("; Source: ${candidate.source.name}")
+                writer.appendLine("; VIF command offset: 0x${hex(candidate.commandOffset)}")
+                writer.appendLine("; Payload offset: 0x${hex(candidate.dataOffset)}")
+                writer.appendLine("; VU instruction address: 0x${candidate.address.toString(16).uppercase(Locale.ROOT)}")
+                writer.appendLine("; Instruction pairs: ${candidate.count}; plausibility score: ${candidate.score}%")
                 writer.appendLine("; VU0/VU1 target unresolved unless VIF0/VIF1 DMA context is available.")
                 writer.appendLine()
                 repeat(candidate.count) { indexInProgram ->
@@ -130,9 +130,9 @@ internal object Ps2VuMicroAnalyzer {
         File(output, "summary.txt").writeText(buildString {
             appendLine("DecompileKIX · PS2 VU MICRO ANALYSIS")
             appendLine("VIF upload command: MPG (0x4A)")
-            appendLine("Extracted candidate programs: §{candidates.size}")
+            appendLine("Extracted candidate programs: ${candidates.size}")
             appendLine("64-bit instruction pairs: $pairs")
-            appendLine("Source files with candidates: §{scanned.distinct().size}")
+            appendLine("Source files with candidates: ${scanned.distinct().size}")
             scanned.distinct().take(250).forEach { appendLine("- $it") }
             appendLine()
             appendLine("Files: vu-micro-programs.asm and vu-micro-NNN.bin")
@@ -142,7 +142,7 @@ internal object Ps2VuMicroAnalyzer {
         return if (candidates.isEmpty()) {
             "No confident VIF MPG upload candidates found. Report saved to output/ps2-vu/summary.txt."
         } else {
-            "VU Micro scan complete: §{candidates.size} programs / $pairs instruction pairs. Raw binaries and Assembly saved to output/ps2-vu/."
+            "VU Micro scan complete: ${candidates.size} programs / $pairs instruction pairs. Raw binaries and Assembly saved to output/ps2-vu/."
         }
     }
 

@@ -113,8 +113,9 @@ object Iso9660Engine {
             val cnfText = systemCnf?.let {
                 readEntryPrefix(raf, layout, it, 64 * 1024).toString(Charset.forName("ISO-8859-1"))
             }.orEmpty()
-            val bootLine = Regex("(?im)^\\s*BOOT2\\s*=\\s*(.+?)\\s*$")
-                .find(cnfText)?.groupValues?.getOrNull(1)?.trim()
+            val bootMatch = Regex("(?im)^\\s*(BOOT2?)\\s*=\\s*(.+?)\\s*$").find(cnfText)
+            val bootKey = bootMatch?.groupValues?.getOrNull(1)?.uppercase(Locale.ROOT)
+            val bootLine = bootMatch?.groupValues?.getOrNull(2)?.trim()
             val bootPath = bootLine?.let { cleanBootPath(it) }
             val bootEntry = bootPath?.let { path ->
                 allFiles.firstOrNull {
@@ -208,7 +209,8 @@ object Iso9660Engine {
                     appendLine("SYSTEM.CNF: not found (this may be a non-console or data-only ISO).")
                 } else {
                     appendLine("SYSTEM.CNF: found")
-                    appendLine("BOOT2: ${bootLine ?: "not present"}")
+                    appendLine("${bootKey ?: "BOOT/BOOT2"}: ${bootLine ?: "not present"}")
+                    appendLine("Disc boot family: ${if (bootKey == "BOOT") "PlayStation 1-style BOOT" else if (bootKey == "BOOT2") "PlayStation 2-style BOOT2" else "not identified"}")
                     appendLine("Boot ELF: ${bootEntry?.path ?: if (bootPath != null) "not found in disc tree" else "not identified"}")
                     bootPath?.let { appendLine("Boot path: $it") }
                     Regex("(?im)^\\s*(VER|VMODE)\\s*=\\s*(.+?)\\s*$").findAll(cnfText)

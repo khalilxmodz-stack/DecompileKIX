@@ -77,25 +77,25 @@ internal object ConsoleRomAnalyzer {
         asm.writeText(buildString {
             appendLine("; DecompileKIX · PlayStation 1 PS-X EXE")
             appendLine("; CPU: R3000A / MIPS-I compatible")
-            appendLine("; PC=0x§{hex(pc)} GP=0x§{hex(gp)}")
-            appendLine("; Load address=0x§{hex(load)}; declared text bytes=$declared")
-            appendLine("; Data=0x§{hex(dataAddr)} / $dataSize; BSS=0x§{hex(bssAddr)} / $bssSize")
-            appendLine("; Stack=0x§{hex(stackAddr)} / $stackSize")
+            appendLine("; PC=0x${hex(pc)} GP=0x${hex(gp)}")
+            appendLine("; Load address=0x${hex(load)}; declared text bytes=$declared")
+            appendLine("; Data=0x${hex(dataAddr)} / $dataSize; BSS=0x${hex(bssAddr)} / $bssSize")
+            appendLine("; Stack=0x${hex(stackAddr)} / $stackSize")
             appendLine("; Raw unknown instructions are preserved by Capstone.")
             appendLine(); append(decoded)
         })
         File(out, "psx-analysis.txt").writeText(buildString {
             appendLine("DecompileKIX · PLAYSTATION 1 PS-X EXE")
-            appendLine("File: §{input.name}")
-            appendLine("File size: §{raf.length()} bytes; header: 0x800 bytes")
-            appendLine("PC: 0x§{hex(pc)}; GP: 0x§{hex(gp)}")
-            appendLine("Text address: 0x§{hex(load)}; declared: $declared; processed: $size")
+            appendLine("File: ${input.name}")
+            appendLine("File size: ${raf.length()} bytes; header: 0x800 bytes")
+            appendLine("PC: 0x${hex(pc)}; GP: 0x${hex(gp)}")
+            appendLine("Text address: 0x${hex(load)}; declared: $declared; processed: $size")
             if (size < declared) appendLine("WARNING: payload size clamped to file bounds / 16 MiB safety cap.")
-            appendLine("Data: 0x§{hex(dataAddr)} / $dataSize")
-            appendLine("BSS: 0x§{hex(bssAddr)} / $bssSize")
-            appendLine("Stack: 0x§{hex(stackAddr)} / $stackSize")
-            appendLine("Capstone: §{NativeCapstone.version()}")
-            appendLine("Assembly: §{asm.name}; raw text: §{raw.name}")
+            appendLine("Data: 0x${hex(dataAddr)} / $dataSize")
+            appendLine("BSS: 0x${hex(bssAddr)} / $bssSize")
+            appendLine("Stack: 0x${hex(stackAddr)} / $stackSize")
+            appendLine("Capstone: ${NativeCapstone.version()}")
+            appendLine("Assembly: ${asm.name}; raw text: ${raw.name}")
             appendLine("Note: this does not recover original C/C++ source or unpack every proprietary game archive.")
         })
         return "PS1 PS-X EXE analyzed: $size text bytes processed. Assembly saved to output/console-rom/psx-disassembly.asm."
@@ -127,7 +127,7 @@ internal object ConsoleRomAnalyzer {
         val asm = File(out, "nes-prg-disassembly.asm")
         asm.bufferedWriter(Charsets.UTF_8).use { w ->
             w.appendLine("; DecompileKIX · NES 6502 PRG ROM")
-            w.appendLine("; Format: §{if (nes2) "NES 2.0" else "iNES"}; mapper=$mapper submapper=$submapper")
+            w.appendLine("; Format: ${if (nes2) "NES 2.0" else "iNES"}; mapper=$mapper submapper=$submapper")
             w.appendLine("; Bank CPU addresses are estimates; mapper switching is not emulated.")
             var p = 0
             while (p < rom.size) {
@@ -137,7 +137,7 @@ internal object ConsoleRomAnalyzer {
                 val base = when { prgSize == 16384L -> 0xC000; prgSize == 32768L -> 0x8000; bank == banks - 1 -> 0xC000; else -> 0x8000 }
                 if (inBank == 0) {
                     w.appendLine()
-                    w.appendLine("; ===== PRG bank $bank, approximate CPU base 0x§{base.toString(16).uppercase(Locale.ROOT)} =====")
+                    w.appendLine("; ===== PRG bank $bank, approximate CPU base 0x${base.toString(16).uppercase(Locale.ROOT)} =====")
                 }
                 val op = ops[rom[p].toInt() and 255]
                 val len = when (op.mode) { "imp","acc" -> 1; "imm","zp","zpx","zpy","indx","indy","rel" -> 2; else -> 3 }
@@ -156,23 +156,23 @@ internal object ConsoleRomAnalyzer {
         }
         val vectors = if (prgSize >= 6) {
             val b = ByteArray(6); raf.seek(prgOffset + prgSize - 6); raf.readFully(b)
-            "NMI=0x§{hex(u16(b,0).toLong(),4)}, RESET=0x§{hex(u16(b,2).toLong(),4)}, IRQ=0x§{hex(u16(b,4).toLong(),4)}"
+            "NMI=0x${hex(u16(b,0).toLong(),4)}, RESET=0x${hex(u16(b,2).toLong(),4)}, IRQ=0x${hex(u16(b,4).toLong(),4)}"
         } else "unavailable"
         val mirror = when { (f6 and 8) != 0 -> "Four-screen"; (f6 and 1) != 0 -> "Vertical"; else -> "Horizontal" }
         val trailing = raf.length() - prgOffset - prgSize - chrSize
         File(out, "nes-analysis.txt").writeText(buildString {
             appendLine("DecompileKIX · NINTENDO NES ROM")
-            appendLine("Input: §{input.name}")
-            appendLine("Format: §{if (nes2) "NES 2.0" else "iNES 1.0"}")
+            appendLine("Input: ${input.name}")
+            appendLine("Format: ${if (nes2) "NES 2.0" else "iNES 1.0"}")
             appendLine("Mapper: $mapper; submapper: $submapper")
             appendLine("PRG-ROM: $prgSize bytes; CHR-ROM: $chrSize bytes")
-            appendLine("Trainer: §{trainer?.name ?: "none"}")
-            appendLine("Mirroring: $mirror; battery flag: §{(f6 and 2) != 0}")
-            appendLine("PRG 16-KiB banks: §{(prgSize + 16383) / 16384}; CHR 8-KiB banks: §{(chrSize + 8191) / 8192}")
+            appendLine("Trainer: ${trainer?.name ?: "none"}")
+            appendLine("Mirroring: $mirror; battery flag: ${(f6 and 2) != 0}")
+            appendLine("PRG 16-KiB banks: ${(prgSize + 16383) / 16384}; CHR 8-KiB banks: ${(chrSize + 8191) / 8192}")
             appendLine("Vectors from PRG tail: $vectors")
             appendLine("Trailing undeclared bytes: $trailing")
-            appendLine("Extracted: §{prg.name}, §{chr?.name ?: "CHR RAM/no CHR-ROM"}")
-            appendLine("Assembly: §{asm.name}")
+            appendLine("Extracted: ${prg.name}, ${chr?.name ?: "CHR RAM/no CHR-ROM"}")
+            appendLine("Assembly: ${asm.name}")
             if (prgSize > count) appendLine("WARNING: disassembly limited to $count bytes.")
             appendLine("Limitations: no mapper emulation, graphics/audio decoder or bank-state reconstruction. CPU bank addresses are approximate.")
         })
@@ -183,17 +183,17 @@ internal object ConsoleRomAnalyzer {
         val address = lo or (hi shl 8)
         return when (mode) {
             "imp" -> ""; "acc" -> "A"
-            "imm" -> "#\\$" + hex(lo.toLong(), 2)
-            "zp" -> "\\$" + hex(lo.toLong(), 2)
-            "zpx" -> "\\$" + hex(lo.toLong(), 2) + ",X"
-            "zpy" -> "\\$" + hex(lo.toLong(), 2) + ",Y"
-            "abs" -> "\\$" + hex(address.toLong(), 4)
-            "abx" -> "\\$" + hex(address.toLong(), 4) + ",X"
-            "aby" -> "\\$" + hex(address.toLong(), 4) + ",Y"
-            "ind" -> "(\\$" + hex(address.toLong(), 4) + ")"
-            "indx" -> "(\\$" + hex(lo.toLong(), 2) + ",X)"
-            "indy" -> "(\\$" + hex(lo.toLong(), 2) + "),Y"
-            "rel" -> { val d = if ((lo and 128) != 0) lo - 256 else lo; "\\$" + hex(((pc + 2 + d) and 65535).toLong(), 4) }
+            "imm" -> "#\$" + hex(lo.toLong(), 2)
+            "zp" -> "\$" + hex(lo.toLong(), 2)
+            "zpx" -> "\$" + hex(lo.toLong(), 2) + ",X"
+            "zpy" -> "\$" + hex(lo.toLong(), 2) + ",Y"
+            "abs" -> "\$" + hex(address.toLong(), 4)
+            "abx" -> "\$" + hex(address.toLong(), 4) + ",X"
+            "aby" -> "\$" + hex(address.toLong(), 4) + ",Y"
+            "ind" -> "(\$" + hex(address.toLong(), 4) + ")"
+            "indx" -> "(\$" + hex(lo.toLong(), 2) + ",X)"
+            "indy" -> "(\$" + hex(lo.toLong(), 2) + "),Y"
+            "rel" -> { val d = if ((lo and 128) != 0) lo - 256 else lo; "\$" + hex(((pc + 2 + d) and 65535).toLong(), 4) }
             else -> ""
         }
     }

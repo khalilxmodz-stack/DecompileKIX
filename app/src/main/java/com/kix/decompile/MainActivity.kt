@@ -251,13 +251,35 @@ private fun DecompileKixApp(
                         val outputRoot = File(project.folderPath, "output")
                     val extension = project.extension.uppercase(Locale.ROOT)
                     when {
+                            ConsoleRomAnalyzer.supports(inputFile) ->
+                                ConsoleRomAnalyzer.analyze(inputFile, File(outputRoot, "console-rom"))
+
                             extension in setOf("ISO", "IMG", "MDF", "NRG") ||
-                                (extension == "BIN" && Iso9660Engine.supports(inputFile)) ->
-                                Iso9660Engine.inspectAndExtract(inputFile, File(outputRoot, "iso9660"))
+                                (extension == "BIN" && Iso9660Engine.supports(inputFile)) -> {
+                                val isoMessage = Iso9660Engine.inspectAndExtract(inputFile, File(outputRoot, "iso9660"))
+                                val extractedRoot = File(outputRoot, "iso9660/files")
+                                val vuMessage = Ps2VuMicroAnalyzer.scanDirectory(extractedRoot, File(outputRoot, "ps2-vu"))
+                                val psxExecutables = if (extractedRoot.isDirectory) {
+                                    extractedRoot.walkTopDown()
+                                        .filter { it.isFile && it.extension.equals("EXE", true) && ConsoleRomAnalyzer.supports(it) }
+                                        .take(8).toList()
+                                } else emptyList()
+                                val psxMessages = psxExecutables.mapIndexed { index, executable ->
+                                    ConsoleRomAnalyzer.analyze(executable, File(outputRoot, "console-rom/psx-$index"))
+                                }
+                                buildString {
+                                    appendLine(isoMessage)
+                                    appendLine(vuMessage)
+                                    psxMessages.forEach { appendLine(it) }
+                                }.trim()
+                            }
 
                             extension in setOf("ELF", "SO", "IRX", "PRX", "O") ||
-                                (extension == "BIN" && ElfAnalyzer.supports(inputFile)) ->
-                                ElfAnalyzer.analyze(inputFile, File(outputRoot, "elf"))
+                                (extension == "BIN" && ElfAnalyzer.supports(inputFile)) -> {
+                                val elfMessage = ElfAnalyzer.analyze(inputFile, File(outputRoot, "elf"))
+                                val vuMessage = Ps2VuMicroAnalyzer.scanFile(inputFile, File(outputRoot, "ps2-vu"))
+                                "$elfMessage\n$vuMessage"
+                            }
 
                             extension in setOf("APK", "DEX", "AAB", "APKS", "XAPK", "JAR", "ZIP") ->
                                 JadxEngine.decompile(inputFile, outputRoot).message
@@ -272,6 +294,45 @@ private fun DecompileKixApp(
                 Toast.makeText(context, resultMessage, Toast.LENGTH_LONG).show()
             } catch (error: Exception) {
                 analysisMessage = "Analysis failed: ${error.message ?: error.javaClass.simpleName}"
+                Toast.makeText(context, analysisMessage, Toast.LENGTH_LONG).show()
+            } finally {
+                isDecompiling = false
+            }
+        }
+    }
+
+
+    fun startVuExtract(project: ProjectEntry) {
+        if (isDecompiling) return
+        scope.launch {
+            isDecompiling = true
+            analysisMessage = "Scanning VIF MPG uploads and extracting VU microprograms..."
+            try {
+                val resultMessage = withContext(Dispatchers.IO) {
+                    val inputFile = File(project.folderPath, "input").listFiles()?.firstOrNull { it.isFile }
+                    if (inputFile == null) "Analysis failed: the imported input file is missing."
+                    else {
+                        val outputRoot = File(project.folderPath, "output")
+                        val extractedRoot = File(outputRoot, "iso9660/files")
+                        when {
+                            Iso9660Engine.supports(inputFile) -> {
+                                Iso9660Engine.inspectAndExtract(inputFile, File(outputRoot, "iso9660"))
+                                Ps2VuMicroAnalyzer.scanDirectory(extractedRoot, File(outputRoot, "ps2-vu"))
+                            }
+                            ElfAnalyzer.supports(inputFile) ->
+                                Ps2VuMicroAnalyzer.scanFile(inputFile, File(outputRoot, "ps2-vu"))
+                            extractedRoot.isDirectory ->
+                                Ps2VuMicroAnalyzer.scanDirectory(extractedRoot, File(outputRoot, "ps2-vu"))
+                            else -> "Import a PS2 ELF/IRX or inspect a PS2 ISO before extracting VU microcode."
+                        }
+                    }
+                }
+                analysisMessage = resultMessage
+                projectRefreshToken++
+                projects = withContext(Dispatchers.IO) { readProjects(storagePath) }
+                Toast.makeText(context, resultMessage, Toast.LENGTH_LONG).show()
+            } catch (error: Exception) {
+                analysisMessage = "VU extraction failed: ${error.message ?: error.javaClass.simpleName}"
                 Toast.makeText(context, analysisMessage, Toast.LENGTH_LONG).show()
             } finally {
                 isDecompiling = false
@@ -330,6 +391,7 @@ private fun DecompileKixApp(
                         refreshToken = projectRefreshToken,
                         onDecompile = { startDecompile(selectedProject!!) },
                         onDisassemble = { startDisassemble(selectedProject!!) },
+                        onVuExtract = { startVuExtract(selectedProject!!) },
                         onBack = {
                             selectedProject = null
                             analysisMessage = ""
@@ -577,6 +639,7 @@ private fun ProjectDetails(
     refreshToken: Int,
     onDecompile: () -> Unit,
     onDisassemble: () -> Unit,
+    onVuExtract: () -> Unit,
     onBack: () -> Unit
 ) {
     val scope = rememberCoroutineScope()
@@ -625,6 +688,8 @@ private fun ProjectDetails(
         (extension == "BIN" && importedInput?.let { ElfAnalyzer.supports(it) } == true)
     val canDisassemble = canAnalyzeElf &&
         importedInput?.let { ElfAnalyzer.supportsDisassembly(it) } == true
+    val canAnalyzeConsole = importedInput?.let { ConsoleRomAnalyzer.supports(it) } == true
+    val canExtractVuMicro = canAnalyzeIso || canAnalyzeElf
     val sourceFiles = remember(project.folderPath, refreshToken) {
         listSourceFiles(File(project.folderPath, "output/jadx/sources"))
     }
@@ -695,6 +760,28 @@ private fun ProjectDetails(
                 onClick = onDecompile
             )
         }
+        if (canAnalyzeConsole) {
+            EngineActionCard(
+                title = "NES / PS1 · Console analyzer",
+                description = "Analyze NES iNES / NES 2.0 headers and mappers, extract trainer/PRG/CHR, or parse PS-X EXE and disassemble the R3000A text segment.",
+                buttonText = "Analyze console ROM / EXE",
+                busyText = "Analyzing console file...",
+                busy = isDecompiling,
+                tint = Mint,
+                onClick = onDecompile
+            )
+        }
+        if (canExtractVuMicro) {
+            EngineActionCard(
+                title = "PS2 · VU Micro Mode extractor",
+                description = "Scan ELF/IRX files or extracted PS2 disc contents for VIF MPG uploads. Export raw 64-bit microprogram binaries and paired Upper/Lower VU Assembly.",
+                buttonText = "Extract VU microprograms",
+                busyText = "Scanning VIF / VU data...",
+                busy = isDecompiling,
+                tint = Amber,
+                onClick = onVuExtract
+            )
+        }
         if (canDisassemble) {
             EngineActionCard(
                 title = "Capstone · Assembly disassembler",
@@ -706,7 +793,7 @@ private fun ProjectDetails(
                 onClick = onDisassemble
             )
         }
-        if (!canDecompile && !canAnalyzeIso && !canAnalyzeElf) {
+        if (!canDecompile && !canAnalyzeIso && !canAnalyzeElf && !canAnalyzeConsole) {
             Card(colors = CardDefaults.cardColors(containerColor = Panel), shape = RoundedCornerShape(18.dp)) {
                 Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(7.dp)) {
                     Text("File imported safely", color = White, fontWeight = FontWeight.Bold)
@@ -979,7 +1066,10 @@ private fun readAssemblyPage(
 }
 
 private fun listAnalysisReports(outputRoot: File): List<File> {
-    val roots = listOf(File(outputRoot, "iso9660"), File(outputRoot, "elf"))
+    val roots = listOf(
+        File(outputRoot, "iso9660"), File(outputRoot, "elf"),
+        File(outputRoot, "ps2-vu"), File(outputRoot, "console-rom")
+    )
     return roots.flatMap { root ->
         if (!root.isDirectory) emptyList()
         else root.walkTopDown().filter {
@@ -1054,8 +1144,9 @@ private fun ToolsScreen() {
     ) {
         PageHeading("Analysis tools", "A modular toolbox for different binary formats.")
         ToolCard(Icons.Filled.Android, "APK / DEX", "JADX: Java source and Android resource decompilation", "ACTIVE · ON DEVICE", Mint)
-        ToolCard(Icons.Filled.Memory, "ELF / Native", "PS2 R5900 Assembly: MIPS III + MMI/MMI0-3 + COP2/VU0 Macro with Capstone fallback", "ACTIVE · ON DEVICE", Sky)
-        ToolCard(Icons.Filled.DiscFull, "ISO / Disk image", "ISO 9660 tree, SYSTEM.CNF boot metadata, IRX inventory and extraction", "ACTIVE · ON DEVICE", Violet)
+        ToolCard(Icons.Filled.Memory, "PS2 ELF / VU", "R5900 + MMI, VU0 Macro and VIF MPG VU Micro extraction with raw binary exports", "ACTIVE · ON DEVICE", Sky)
+        ToolCard(Icons.Filled.DiscFull, "ISO / Disk image", "ISO 9660 tree, PS1 BOOT / PS2 BOOT2 metadata, IRX inventory and extraction", "ACTIVE · ON DEVICE", Violet)
+        ToolCard(Icons.Filled.Code, "NES / PlayStation 1", "iNES / NES 2.0 mapper and 6502 analysis, plus PS-X EXE R3000A disassembly", "ACTIVE · ON DEVICE", Mint)
         ToolCard(Icons.Filled.Archive, "Archives & data", "ZIP inspection and structured file extraction", "BASIC IMPORT", Amber)
         Card(colors = CardDefaults.cardColors(containerColor = Panel), shape = RoundedCornerShape(16.dp)) {
             Row(Modifier.padding(15.dp), verticalAlignment = Alignment.CenterVertically) {
