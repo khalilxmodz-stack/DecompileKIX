@@ -124,10 +124,13 @@ internal object ConsoleRomAnalyzer {
         val count = minOf(prgSize, MAX_ASM.toLong()).toInt()
         val rom = ByteArray(count); raf.seek(prgOffset); raf.readFully(rom)
         val banks = ((count + 0x3FFF) / 0x4000).coerceAtLeast(1)
+        val formatName = if (nes2) "NES 2.0" else "iNES 1.0"
+        val trainerName = trainer?.name ?: "none"
+        val chrName = chr?.name ?: "CHR RAM/no CHR-ROM"
         val asm = File(out, "nes-prg-disassembly.asm")
         asm.bufferedWriter(Charsets.UTF_8).use { w ->
             w.appendLine("; DecompileKIX · NES 6502 PRG ROM")
-            w.appendLine("; Format: ${if (nes2) "NES 2.0" else "iNES"}; mapper=$mapper submapper=$submapper")
+            w.appendLine("; Format: $formatName; mapper=$mapper submapper=$submapper")
             w.appendLine("; Bank CPU addresses are estimates; mapper switching is not emulated.")
             var p = 0
             while (p < rom.size) {
@@ -149,7 +152,8 @@ internal object ConsoleRomAnalyzer {
                 val raw = (0 until len).joinToString(" ") { "%02X".format(Locale.ROOT, rom[p + it].toInt() and 255) }
                 w.append(String.format(Locale.ROOT, "bank%02d+%04X  %-8s  ", bank, inBank, raw))
                     .append(op.name.padEnd(4)).append(" ").append(operand(op.mode, lo, hi, base + inBank))
-                    .append(if (op.name in unofficial) " ; unofficial opcode" else "").newLine()
+                    .append(if (op.name in unofficial) " ; unofficial opcode" else "")
+                w.newLine()
                 p += len
             }
             if (prgSize > count) w.appendLine("; LIMIT: listing covers first $count of $prgSize PRG bytes.")
@@ -163,15 +167,15 @@ internal object ConsoleRomAnalyzer {
         File(out, "nes-analysis.txt").writeText(buildString {
             appendLine("DecompileKIX · NINTENDO NES ROM")
             appendLine("Input: ${input.name}")
-            appendLine("Format: ${if (nes2) "NES 2.0" else "iNES 1.0"}")
+            appendLine("Format: $formatName")
             appendLine("Mapper: $mapper; submapper: $submapper")
             appendLine("PRG-ROM: $prgSize bytes; CHR-ROM: $chrSize bytes")
-            appendLine("Trainer: ${trainer?.name ?: "none"}")
+            appendLine("Trainer: $trainerName")
             appendLine("Mirroring: $mirror; battery flag: ${(f6 and 2) != 0}")
             appendLine("PRG 16-KiB banks: ${(prgSize + 16383) / 16384}; CHR 8-KiB banks: ${(chrSize + 8191) / 8192}")
             appendLine("Vectors from PRG tail: $vectors")
             appendLine("Trailing undeclared bytes: $trailing")
-            appendLine("Extracted: ${prg.name}, ${chr?.name ?: "CHR RAM/no CHR-ROM"}")
+            appendLine("Extracted: ${prg.name}, $chrName")
             appendLine("Assembly: ${asm.name}")
             if (prgSize > count) appendLine("WARNING: disassembly limited to $count bytes.")
             appendLine("Limitations: no mapper emulation, graphics/audio decoder or bank-state reconstruction. CPU bank addresses are approximate.")

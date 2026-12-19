@@ -1,5 +1,7 @@
 package com.kix.decompile
 
+import java.util.Locale
+
 /**
  * PlayStation 2 Emotion Engine (Toshiba/Sony R5900) instruction decoder.
  *

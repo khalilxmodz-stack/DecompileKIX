@@ -261,7 +261,7 @@ private fun DecompileKixApp(
                                 val vuMessage = Ps2VuMicroAnalyzer.scanDirectory(extractedRoot, File(outputRoot, "ps2-vu"))
                                 val psxExecutables = if (extractedRoot.isDirectory) {
                                     extractedRoot.walkTopDown()
-                                        .filter { it.isFile && it.extension.equals("EXE", true) && ConsoleRomAnalyzer.supports(it) }
+                                        .filter { it.isFile && ConsoleRomAnalyzer.supports(it) }
                                         .take(8).toList()
                                 } else emptyList()
                                 val psxMessages = psxExecutables.mapIndexed { index, executable ->

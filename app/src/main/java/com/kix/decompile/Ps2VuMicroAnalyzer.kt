@@ -121,7 +121,7 @@ internal object Ps2VuMicroAnalyzer {
                     writer.append("0x").append(address.toString(16).uppercase(Locale.ROOT).padStart(4, '0'))
                         .append("  ").append(String.format(Locale.ROOT, "%08X %08X", upper, lower))
                         .append("  ").append(R5900Decoder.decodeVuMicroPair(lower, upper, address.toLong()))
-                        .newLine()
+                    writer.newLine()
                     pairs++
                 }
                 writer.appendLine()
