@@ -249,33 +249,8 @@ private fun DecompileKixApp(
                         "Analysis failed: the imported input file is missing."
                     } else {
                         val outputRoot = File(project.folderPath, "output")
-                    
-    fun loadAssemblyPage(file: File, page: Int, query: String) {
-        if (assemblyLoading) return
-        scope.launch {
-            assemblyLoading = true
-            try {
-                val result = withContext(Dispatchers.IO) {
-                    readAssemblyPage(file, page, query)
-                }
-                openedFile = file
-                openedCode = ""
-                assemblyPage = page
-                assemblyPageText = result.text
-                assemblyTotalMatches = result.totalMatches
-                assemblyHasNext = result.hasNext
-            } catch (error: Exception) {
-                assemblyPageText = "Unable to read Assembly listing: ${error.message ?: error.javaClass.simpleName}"
-                assemblyTotalMatches = 0
-                assemblyHasNext = false
-            } finally {
-                assemblyLoading = false
-            }
-        }
-    }
-
-    val extension = project.extension.uppercase(Locale.ROOT)
-                        when {
+                    val extension = project.extension.uppercase(Locale.ROOT)
+                    when {
                             extension in setOf("ISO", "IMG", "MDF", "NRG") ||
                                 (extension == "BIN" && Iso9660Engine.supports(inputFile)) ->
                                 Iso9660Engine.inspectAndExtract(inputFile, File(outputRoot, "iso9660"))
@@ -614,6 +589,30 @@ private fun ProjectDetails(
     var assemblyTotalMatches by remember(project.folderPath) { mutableStateOf(0) }
     var assemblyHasNext by remember(project.folderPath) { mutableStateOf(false) }
     var assemblyLoading by remember(project.folderPath) { mutableStateOf(false) }
+
+    fun loadAssemblyPage(file: File, page: Int, query: String) {
+        if (assemblyLoading) return
+        scope.launch {
+            assemblyLoading = true
+            try {
+                val result = withContext(Dispatchers.IO) {
+                    readAssemblyPage(file, page, query)
+                }
+                openedFile = file
+                openedCode = ""
+                assemblyPage = page
+                assemblyPageText = result.text
+                assemblyTotalMatches = result.totalMatches
+                assemblyHasNext = result.hasNext
+            } catch (error: Exception) {
+                assemblyPageText = "Unable to read Assembly page: ${error.message ?: error.javaClass.simpleName}"
+                assemblyTotalMatches = 0
+                assemblyHasNext = false
+            } finally {
+                assemblyLoading = false
+            }
+        }
+    }
 
     val extension = project.extension.uppercase(Locale.ROOT)
     val importedInput = remember(project.folderPath) {
