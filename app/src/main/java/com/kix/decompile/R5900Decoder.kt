@@ -418,7 +418,7 @@ internal object R5900Decoder {
         val operands = when (spec.form) {
             "" -> ""
             "jump" -> hex(target)
-            "code" -> hex((word ushr 6) and 0xFFFFF)
+            "code" -> hex(((word ushr 6) and 0xFFFFF).toLong())
             "sync" -> ""
             "rs_rt_br" -> "${gpr[rs]}, ${gpr[rt]}, ${hex(target)}"
             "rs_br" -> "${gpr[rs]}, ${hex(target)}"
