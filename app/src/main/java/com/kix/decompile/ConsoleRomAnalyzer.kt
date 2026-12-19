@@ -36,6 +36,22 @@ internal object ConsoleRomAnalyzer {
     } }
     internal fun modeForOpcode(opcode: Int): String = ops.getOrNull(opcode and 0xFF)?.mode ?: "imp"
 
+    internal fun opcodeName(opcode: Int): String =
+        ops.getOrNull(opcode and 0xFF)?.name ?: "???"
+
+    internal fun opcodeMode(opcode: Int): String =
+        ops.getOrNull(opcode and 0xFF)?.mode ?: "imp"
+
+    internal fun instructionLength(mode: String): Int = when (mode) {
+        "imp", "acc" -> 1
+        "imm", "zp", "zpx", "zpy", "indx", "indy", "rel" -> 2
+        else -> 3
+    }
+
+    internal fun formatOperand(mode: String, lo: Int, hi: Int, pc: Int): String =
+        operand(mode, lo, hi, pc)
+
+
     private val unofficial = setOf("KIL","SLO","RLA","SRE","RRA","SAX","ANC","ALR","ARR","XAA","AHX","TAS","SHY","SHX","LAX","LAS","DCP","AXS","ISC")
 
     fun supports(file: File): Boolean {
@@ -164,10 +180,19 @@ internal object ConsoleRomAnalyzer {
             if (prgSize > count) w.appendLine("; LIMIT: listing covers first $count of $prgSize PRG bytes.")
         }
         val pseudoCMessage = NesPseudoCDecompiler.generate(asm, out)
+        val vectorBytes = ByteArray(6)
+        if (prgSize >= 6) {
+            raf.seek(prgOffset + prgSize - 6)
+            raf.readFully(vectorBytes)
+        }
         val vectors = if (prgSize >= 6) {
-            val b = ByteArray(6); raf.seek(prgOffset + prgSize - 6); raf.readFully(b)
-            "NMI=0x${hex(u16(b,0).toLong(),4)}, RESET=0x${hex(u16(b,2).toLong(),4)}, IRQ=0x${hex(u16(b,4).toLong(),4)}"
+            "NMI=0x" + hex(u16(vectorBytes, 0).toLong(), 4) +
+                ", RESET=0x" + hex(u16(vectorBytes, 2).toLong(), 4) +
+                ", IRQ=0x" + hex(u16(vectorBytes, 4).toLong(), 4)
         } else "unavailable"
+        val controlFlow = NesControlFlowAnalyzer.analyze(rom, mapper, vectorBytes, prgSize > count)
+        NesControlFlowAnalyzer.writeReports(controlFlow, out)
+        val controlFlowCMessage = NesPseudoCDecompiler.generateControlFlow(controlFlow, out)
         val mirror = when { (f6 and 8) != 0 -> "Four-screen"; (f6 and 1) != 0 -> "Vertical"; else -> "Horizontal" }
         val trailing = raf.length() - prgOffset - prgSize - chrSize
         File(out, "nes-analysis.txt").writeText(buildString {
@@ -184,13 +209,18 @@ internal object ConsoleRomAnalyzer {
             appendLine("Extracted: ${prg.name}, $chrName")
             appendLine("Assembly: ${asm.name}")
             appendLine("Split Assembly: nes-asm-parts/")
-            appendLine("Pseudo-C: nes-pseudocode.c")
+            appendLine("Raw linear pseudo-C: nes-pseudocode-linear.c")
+            appendLine("Reachable pseudo-C: nes-pseudocode.c")
+            appendLine("Function report: nes-function-report.txt")
+            appendLine("Control flow: nes-control-flow.txt / nes-control-flow.json")
+            appendLine("Call graph: nes-call-graph.txt")
+            appendLine("Per-function C / ASM: nes-functions/")
             appendLine("Index: nes-assembly-index.txt")
-            appendLine("C output note: linear 6502 instruction lift; not original source.")
+            appendLine("C output note: reachable 6502 instruction lift plus a retained linear reference; not original source.")
             if (prgSize > count) appendLine("WARNING: disassembly limited to $count bytes.")
             appendLine("Limitations: no mapper emulation, graphics/audio decoder or bank-state reconstruction. CPU bank addresses are approximate.")
         })
-        return "NES ROM analyzed: mapper $mapper, PRG $prgSize bytes, CHR $chrSize bytes. $pseudoCMessage"
+        return "NES ROM analyzed: mapper " + mapper + ", PRG " + prgSize + " bytes, CHR " + chrSize + " bytes. " + pseudoCMessage + " " + controlFlowCMessage
     }
 
     private fun operand(mode: String, lo: Int, hi: Int, pc: Int): String {
