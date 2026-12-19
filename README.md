@@ -2,7 +2,7 @@
 
 DecompileKIX is an Android reverse-engineering workspace. Each imported file gets an isolated project, the original is preserved in `input/`, and analysis engines write output under `output/`.
 
-## Current features (0.7.0)
+## Current features (0.8.0)
 
 - Modern dark Jetpack Compose interface and Android document-picker import.
 - Isolated project folder and persistent metadata for each imported file.
@@ -11,7 +11,7 @@ DecompileKIX is an Android reverse-engineering workspace. Each imported file get
 - ISO 9660 inspection and extraction, including SYSTEM.CNF / BOOT2 and IRX inventory.
 - ELF32 / ELF64 metadata, segments, sections, symbols and CRC analysis.
 - **PS2 VU Micro Mode**: VIF MPG candidate extraction, paired Upper/Lower VU disassembly and retained raw microprogram binaries.
-- **NES iNES / NES 2.0**: header/mapper analysis, trainer/PRG/CHR extraction, short bank-part Assembly files and 6502 instruction-level pseudo-C.
+- **NES iNES / NES 2.0**: header/mapper analysis, trainer/PRG/CHR extraction, preserved raw linear Assembly, reset/NMI/IRQ-rooted control-flow analysis, reachable function discovery, branch/basic-block maps, call graph, per-function/per-bank Assembly and pseudo-C.
 - **PS1 / PS2 MIPS pseudo-C**: readable instruction-level C-like lifting alongside the original Assembly listing.
 - **PlayStation 1 PS-X EXE**: executable header/load-map analysis and R3000A/MIPS32 Assembly listing.
 - Compact Capstone MIPS libraries are built for `armeabi-v7a` and `arm64-v8a` (these are app CPU ABIs, not the ELF target architecture).
@@ -25,6 +25,17 @@ The scanner searches raw PS2 ELF/disc files and extracted disc contents for VIF 
 ## NES output, Assembly and pseudo-C
 
 NES output is split into compact `nes-asm-parts/` files (each part covers up to 2 KiB of PRG data), with `nes-assembly-index.txt` as the index. `nes-pseudocode.c` lifts common 6502 operations into an abstract CPU/bus model. It is not original source recovery: mapper state, PPU/APU behavior, interrupts, undocumented instructions and code/data boundaries still need manual analysis.
+
+## NES control-flow and function analysis (0.8.0)
+
+NES analysis now keeps two complementary views:
+
+- nes-prg-disassembly.asm and nes-asm-parts/ preserve the full linear byte sweep as a reference, including bytes that were not reachable from an entry point.
+- nes-function-report.txt, nes-control-flow.txt, nes-control-flow.json, and nes-call-graph.txt describe detected entry points, reachable functions, basic-block starts, direct branches, and JSR call relationships.
+- nes-pseudocode.c is the reachable function-oriented C-like output. nes-pseudocode-linear.c keeps the previous broad linear lift for comparison.
+- nes-functions/ stores each detected function as its own .c and .asm file. nes-pseudocode-bank-XX.c and nes-reachable-bank-XX.asm group the reachable code by PRG bank.
+
+The traversal starts from NMI, RESET and IRQ/BRK vectors, follows direct conditional branches, absolute JMP, JSR and ordinary fall-through instructions, and ends functions at RTS/RTI/BRK/KIL or unresolved indirect jumps. It does not guess indirect JMP targets. Switched 0x8000-0xBFFF windows are reported as candidate bank mappings; mapper-register writes, runtime bank state, PPU/APU behavior, interrupt timing, and embedded data/code ambiguity are not fully emulated. The analyzer reduces false decoding of unreachable data, but does not guarantee perfect code/data separation for every cartridge.
 
 ## PlayStation 1 and PS2 pseudo-C
 
