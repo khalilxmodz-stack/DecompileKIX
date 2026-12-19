@@ -266,7 +266,7 @@ internal object R5900Decoder {
         0x7D to op("eatan", "p_fsf"), 0x7E to op("eexp", "p_fsf")
     )
 
-    private const val VU_LOWER_NOP = 0x8000033C.toInt()
+    private val VU_LOWER_NOP = 0x8000033C.toInt()
 
     /**
      * Returns a canonical R5900 mnemonic and operands, or null for an unknown
