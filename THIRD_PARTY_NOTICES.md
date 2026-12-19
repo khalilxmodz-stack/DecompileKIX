@@ -1,4 +1,4 @@
-Third-party software included in DecompileKIX 0.5.0
+Third-party software included in DecompileKIX 0.6.0
 
 Capstone Disassembly Engine
 - Upstream: https://github.com/capstone-engine/capstone

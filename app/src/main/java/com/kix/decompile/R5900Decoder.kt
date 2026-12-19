@@ -402,6 +402,39 @@ internal object R5900Decoder {
         }
     }
 
+
+    /** Decode a 64-bit VU micro instruction as an upper/lower pair. */
+    fun decodeVuMicroPair(lowerWord: Int, upperWord: Int, address: Long): String {
+        val immediate = (upperWord ushr 31) != 0
+        val upperText = if (immediate) "I = 0x" + String.format(Locale.ROOT, "%08X", lowerWord.toLong() and 0xFFFFFFFFL)
+            else decodeVuUpper(upperWord) ?: "upper .word 0x" + String.format(Locale.ROOT, "%08X", upperWord.toLong() and 0xFFFFFFFFL)
+        val lowerText = if (immediate) "lower nop" else
+            decodeVuLower(0x80000000.toInt() or (lowerWord and 0x01FFFFFF), address)
+                ?: "lower .word 0x" + String.format(Locale.ROOT, "%08X", lowerWord.toLong() and 0xFFFFFFFFL)
+        val flags = buildList {
+            if ((upperWord and 0x40000000) != 0) add("E")
+            if ((upperWord and 0x20000000) != 0) add("M")
+            if ((upperWord and 0x10000000) != 0) add("D")
+            if ((upperWord and 0x08000000) != 0) add("T")
+        }.joinToString("")
+        return if (flags.isEmpty()) "U: $upperText  |  L: $lowerText" else "U: $upperText  |  L: $lowerText  ; flags=$flags"
+    }
+
+    fun isKnownVuMicroPair(lowerWord: Int, upperWord: Int): Boolean {
+        if ((upperWord ushr 31) != 0) return true
+        val funct = upperWord and 63
+        val upperKnown = when {
+            funct < 0x30 -> decodeVuUpper(upperWord) != null
+            funct >= 0x3C -> {
+                val x = ((upperWord ushr 6) and 31) * 4 + (funct and 3)
+                x < 0x30 && decodeVuUpperX(upperWord, x) != null
+            }
+            else -> false
+        }
+        val lowerKnown = decodeVuLower(0x80000000.toInt() or (lowerWord and 0x01FFFFFF), 0L) != null
+        return upperKnown || lowerKnown
+    }
+
     private fun format(spec: Spec, word: Int, address: Long): String {
         val rs = word ushr 21 and 31
         val rt = word ushr 16 and 31
