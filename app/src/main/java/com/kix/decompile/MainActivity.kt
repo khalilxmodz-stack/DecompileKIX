@@ -656,6 +656,13 @@ private fun ProjectDetails(
     var assemblyHasNext by remember(project.folderPath) { mutableStateOf(false) }
     var assemblyLoading by remember(project.folderPath) { mutableStateOf(false) }
 
+    var shareDialogVisible by remember(project.folderPath) { mutableStateOf(false) }
+    var shareCandidates by remember(project.folderPath) {
+        mutableStateOf<List<AnalysisSharePack.ShareCandidate>>(emptyList())
+    }
+    var selectedSharePaths by remember(project.folderPath) { mutableStateOf(setOf<String>()) }
+
+
     fun loadAssemblyPage(file: File, page: Int, query: String) {
         if (assemblyLoading) return
         scope.launch {
@@ -826,25 +833,20 @@ private fun ProjectDetails(
                     onClick = {
                         scope.launch {
                             try {
-                                val pack = withContext(Dispatchers.IO) {
-                                    AnalysisSharePack.create(File(project.folderPath))
+                                val candidates = withContext(Dispatchers.IO) {
+                                    AnalysisSharePack.listCandidates(File(project.folderPath))
                                 }
-                                val uri = FileProvider.getUriForFile(
-                                    context,
-                                    context.packageName + ".fileprovider",
-                                    pack
-                                )
-                                val sendIntent = Intent(Intent.ACTION_SEND).apply {
-                                    type = "application/zip"
-                                    putExtra(Intent.EXTRA_STREAM, uri)
-                                    clipData = ClipData.newUri(context.contentResolver, pack.name, uri)
-                                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                if (candidates.isEmpty()) {
+                                    Toast.makeText(context, "No shareable text files were found. Large files are filtered to keep the ZIP compact.", Toast.LENGTH_LONG).show()
+                                } else {
+                                    shareCandidates = candidates
+                                    selectedSharePaths = candidates.map { it.relativePath }.toSet()
+                                    shareDialogVisible = true
                                 }
-                                context.startActivity(Intent.createChooser(sendIntent, "Share analysis pack"))
                             } catch (error: Exception) {
                                 Toast.makeText(
                                     context,
-                                    "Share pack failed: ${error.message ?: error.javaClass.simpleName}",
+                                    "Could not list share files: " + (error.message ?: error.javaClass.simpleName),
                                     Toast.LENGTH_LONG
                                 ).show()
                             }
@@ -855,7 +857,7 @@ private fun ProjectDetails(
                 ) {
                     androidx.compose.material3.Icon(Icons.Filled.UploadFile, null)
                     Spacer(Modifier.width(8.dp))
-                    Text("Create & share compact ZIP (ASM + C + reports)")
+                    Text("Choose files & share compact ZIP")
                 }
                 analysisFiles.forEach { report ->
                     Card(
@@ -1067,6 +1069,97 @@ private fun ProjectDetails(
             }
         }
     }
+    if (shareDialogVisible) {
+        androidx.compose.material3.AlertDialog(
+            onDismissRequest = { shareDialogVisible = false },
+            containerColor = PanelRaised,
+            title = {
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text("Choose files to share", color = White, fontWeight = FontWeight.Bold)
+                    Text("Only selected text files are added. Files over 1.5 MiB are filtered out.", color = Muted, fontSize = 11.sp)
+                }
+            },
+            text = {
+                Column(
+                    modifier = Modifier.height(420.dp).verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        TextButton(onClick = {
+                            selectedSharePaths = shareCandidates.map { it.relativePath }.toSet()
+                        }) { Text("Select all", color = Mint) }
+                        TextButton(onClick = { selectedSharePaths = emptySet() }) {
+                            Text("Clear", color = Muted)
+                        }
+                        Spacer(Modifier.weight(1f))
+                        Text(selectedSharePaths.size.toString() + " / " + shareCandidates.size, color = Mint, fontSize = 10.sp)
+                    }
+                    shareCandidates.forEach { candidate ->
+                        Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                            androidx.compose.material3.Checkbox(
+                                checked = selectedSharePaths.contains(candidate.relativePath),
+                                onCheckedChange = { checked ->
+                                    selectedSharePaths = if (checked) {
+                                        selectedSharePaths + candidate.relativePath
+                                    } else {
+                                        selectedSharePaths - candidate.relativePath
+                                    }
+                                },
+                                colors = androidx.compose.material3.CheckboxDefaults.colors(
+                                    checkedColor = Mint,
+                                    uncheckedColor = Muted,
+                                    checkmarkColor = Ink
+                                )
+                            )
+                            Column(Modifier.weight(1f)) {
+                                Text(candidate.relativePath, color = White, fontSize = 10.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                Text(readableSize(candidate.sizeBytes), color = Muted, fontSize = 9.sp)
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    val chosenPaths = selectedSharePaths.toSet()
+                    if (chosenPaths.isEmpty()) {
+                        Toast.makeText(context, "Select at least one file first.", Toast.LENGTH_SHORT).show()
+                    } else {
+                        shareDialogVisible = false
+                        scope.launch {
+                            try {
+                                val pack = withContext(Dispatchers.IO) {
+                                    AnalysisSharePack.create(File(project.folderPath), chosenPaths)
+                                }
+                                val uri = FileProvider.getUriForFile(
+                                    context,
+                                    context.packageName + ".fileprovider",
+                                    pack
+                                )
+                                val sendIntent = Intent(Intent.ACTION_SEND).apply {
+                                    type = "application/zip"
+                                    putExtra(Intent.EXTRA_STREAM, uri)
+                                    clipData = ClipData.newUri(context.contentResolver, pack.name, uri)
+                                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                }
+                                context.startActivity(Intent.createChooser(sendIntent, "Share selected analysis files"))
+                            } catch (error: Exception) {
+                                Toast.makeText(
+                                    context,
+                                    "Share pack failed: " + (error.message ?: error.javaClass.simpleName),
+                                    Toast.LENGTH_LONG
+                                ).show()
+                            }
+                        }
+                    }
+                }) { Text("Create ZIP & share", color = Mint) }
+            },
+            dismissButton = {
+                TextButton(onClick = { shareDialogVisible = false }) { Text("Cancel", color = Muted) }
+            }
+        )
+    }
+
 }
 
 private data class AssemblyPageResult(
@@ -1113,9 +1206,9 @@ private fun listAnalysisReports(outputRoot: File): List<File> {
     return roots.flatMap { root ->
         if (!root.isDirectory) emptyList()
         else root.walkTopDown().filter {
-            it.isFile && it.extension.lowercase(Locale.ROOT) in setOf("txt", "asm", "c", "h")
-        }.take(30).toList()
-    }.take(60)
+            it.isFile && it.extension.lowercase(Locale.ROOT) in setOf("txt", "asm", "c", "h", "json")
+        }.take(160).toList()
+    }.take(320)
 }
 
 private fun listExtractedFiles(root: File): List<File> {
