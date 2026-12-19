@@ -36,6 +36,9 @@ internal object MipsPseudoCDecompiler {
                     val text = translate(row)
                     if (text == null) {
                         unknown++
+                        w.append("    /* Assembly-only: ").append(row.mnemonic)
+                            .append(if (row.operands.isBlank()) "" else " " + row.operands)
+                            .appendLine(" */")
                     } else {
                         w.append("    /* 0x").append(hex(row.address)).append("  ")
                             .append(row.raw.take(18)).append("  ").append(row.mnemonic)
@@ -150,7 +153,7 @@ internal object MipsPseudoCDecompiler {
     }
 
     private fun reg(input: String): String {
-        val n = input.trim().removePrefix("$").lowercase(Locale.ROOT)
+        val n = input.trim().removePrefix("\$").lowercase(Locale.ROOT)
         val idx = when (n) {
             "zero" -> 0; "at" -> 1; "v0" -> 2; "v1" -> 3
             "a0" -> 4; "a1" -> 5; "a2" -> 6; "a3" -> 7
