@@ -2,7 +2,7 @@
 
 DecompileKIX is an Android reverse-engineering workspace. Each imported file gets an isolated project, the original is preserved in `input/`, and analysis engines write output under `output/`.
 
-## Current features (0.6.0)
+## Current features (0.7.0)
 
 - Modern dark Jetpack Compose interface and Android document-picker import.
 - Isolated project folder and persistent metadata for each imported file.
@@ -11,7 +11,8 @@ DecompileKIX is an Android reverse-engineering workspace. Each imported file get
 - ISO 9660 inspection and extraction, including SYSTEM.CNF / BOOT2 and IRX inventory.
 - ELF32 / ELF64 metadata, segments, sections, symbols and CRC analysis.
 - **PS2 VU Micro Mode**: VIF MPG candidate extraction, paired Upper/Lower VU disassembly and retained raw microprogram binaries.
-- **NES iNES / NES 2.0**: header and mapper analysis, trainer/PRG/CHR extraction and bank-aware 6502 disassembly.
+- **NES iNES / NES 2.0**: header/mapper analysis, trainer/PRG/CHR extraction, short bank-part Assembly files and 6502 instruction-level pseudo-C.
+- **PS1 / PS2 MIPS pseudo-C**: readable instruction-level C-like lifting alongside the original Assembly listing.
 - **PlayStation 1 PS-X EXE**: executable header/load-map analysis and R3000A/MIPS32 Assembly listing.
 - Compact Capstone MIPS libraries are built for `armeabi-v7a` and `arm64-v8a` (these are app CPU ABIs, not the ELF target architecture).
 
@@ -21,11 +22,19 @@ Workspace: `/storage/emulated/0/decompileKIX/FILES/`.
 
 The scanner searches raw PS2 ELF/disc files and extracted disc contents for VIF `MPG` (0x4A) upload candidates. It reads the following NUM × 8-byte microinstruction payload (NUM=0 means 256), retains each accepted payload as a raw `.bin`, and emits paired Upper/Lower VU Assembly in `output/ps2-vu/`. VIF0 versus VIF1 routing is marked unresolved when the DMA/VIF context is unavailable. Candidate scoring is heuristic; this is not a complete DMA-chain emulator and unknown opcodes remain raw.
 
-## NES and PlayStation 1
+## NES output, Assembly and pseudo-C
+
+NES output is split into compact `nes-asm-parts/` files (each part covers up to 2 KiB of PRG data), with `nes-assembly-index.txt` as the index. `nes-pseudocode.c` lifts common 6502 operations into an abstract CPU/bus model. It is not original source recovery: mapper state, PPU/APU behavior, interrupts, undocumented instructions and code/data boundaries still need manual analysis.
+
+## PlayStation 1 and PS2 pseudo-C
 
 NES `.nes` iNES/NES 2.0 files are reported by mapper and header metadata; trainer, PRG and CHR data are extracted and PRG receives a bank-aware 6502 listing. Mapper switching is not emulated, so CPU bank addresses are approximate.
 
-PlayStation 1 `PS-X EXE` files use the 0x800-byte executable header to locate the text payload and disassemble it as little-endian R3000A/MIPS32. The engine does not recover original C/C++ source or unpack every proprietary game archive.
+PlayStation 1 `PS-X EXE` files use the 0x800-byte executable header and produce both `psx-disassembly.asm` and `psx-pseudocode.c`. PS2 MIPS ELF disassembly also produces `disassembly-pseudocode.c`. These are instruction-level lifts, not recovery of original C/C++ source or proprietary game structures.
+
+## Compact sharing
+
+The project screen can create and share `output/analysis-share.zip`. It includes text reports, Assembly and pseudo-C while excluding ROM/ISO/ELF inputs and extracted binary assets, making analysis results practical to attach without sending the original game image.
 
 ## Capstone Assembly disassembler
 
