@@ -278,6 +278,39 @@ private fun DecompileKixApp(
         }
     }
 
+
+    fun startDisassemble(project: ProjectEntry) {
+        if (isDecompiling) return
+        scope.launch {
+            isDecompiling = true
+            analysisMessage = "Capstone is mapping executable ELF segments..."
+            try {
+                val resultMessage = withContext(Dispatchers.IO) {
+                    val inputFile = File(project.folderPath, "input")
+                        .listFiles()?.firstOrNull { it.isFile }
+                    if (inputFile == null) {
+                        "Analysis failed: the imported input file is missing."
+                    } else {
+                        ElfAnalyzer.disassembleExecutable(
+                            inputFile,
+                            File(project.folderPath, "output/elf")
+                        )
+                    }
+                }
+                analysisMessage = resultMessage
+                projectRefreshToken++
+                projects = withContext(Dispatchers.IO) { readProjects(storagePath) }
+                Toast.makeText(context, resultMessage, Toast.LENGTH_LONG).show()
+            } catch (error: Exception) {
+                analysisMessage = "Disassembly failed: ${error.message ?: error.javaClass.simpleName}"
+                Toast.makeText(context, analysisMessage, Toast.LENGTH_LONG).show()
+            } finally {
+                isDecompiling = false
+            }
+        }
+    }
+
+
     LaunchedEffect(storageReady) {
         if (storageReady) {
             projects = withContext(Dispatchers.IO) { readProjects(storagePath) }
@@ -295,6 +328,7 @@ private fun DecompileKixApp(
                         analysisMessage = analysisMessage,
                         refreshToken = projectRefreshToken,
                         onDecompile = { startDecompile(selectedProject!!) },
+                        onDisassemble = { startDisassemble(selectedProject!!) },
                         onBack = {
                             selectedProject = null
                             analysisMessage = ""
@@ -541,6 +575,7 @@ private fun ProjectDetails(
     analysisMessage: String,
     refreshToken: Int,
     onDecompile: () -> Unit,
+    onDisassemble: () -> Unit,
     onBack: () -> Unit
 ) {
     val scope = rememberCoroutineScope()
@@ -623,6 +658,17 @@ private fun ProjectDetails(
                 busy = isDecompiling,
                 tint = Sky,
                 onClick = onDecompile
+            )
+        }
+        if (canAnalyzeElf) {
+            EngineActionCard(
+                title = "Capstone · Assembly disassembler",
+                description = "Disassemble executable ELF segments into address-labelled Assembly. MIPS ELF files use the MIPS III baseline for PS2 Emotion Engine analysis; unknown R5900 MMI / COP2 words are preserved as .word.",
+                buttonText = "Disassemble to Assembly",
+                busyText = "Disassembling code...",
+                busy = isDecompiling,
+                tint = Violet,
+                onClick = onDisassemble
             )
         }
         if (!canDecompile && !canAnalyzeIso && !canAnalyzeElf) {
@@ -794,7 +840,7 @@ private fun listAnalysisReports(outputRoot: File): List<File> {
     return roots.flatMap { root ->
         if (!root.isDirectory) emptyList()
         else root.walkTopDown().filter {
-            it.isFile && it.extension.equals("txt", ignoreCase = true)
+            it.isFile && it.extension.lowercase(Locale.ROOT) in setOf("txt", "asm")
         }.take(30).toList()
     }.take(60)
 }
@@ -865,14 +911,14 @@ private fun ToolsScreen() {
     ) {
         PageHeading("Analysis tools", "A modular toolbox for different binary formats.")
         ToolCard(Icons.Filled.Android, "APK / DEX", "JADX: Java source and Android resource decompilation", "ACTIVE · ON DEVICE", Mint)
-        ToolCard(Icons.Filled.Memory, "ELF / Native", "ELF32/64 headers, segments, sections, symbols, CRC and console references", "ACTIVE · ON DEVICE", Sky)
+        ToolCard(Icons.Filled.Memory, "ELF / Native", "ELF parser + Capstone Assembly for MIPS/PS2, ARM, x86, PowerPC and RISC-V", "ACTIVE · ON DEVICE", Sky)
         ToolCard(Icons.Filled.DiscFull, "ISO / Disk image", "ISO 9660 tree, SYSTEM.CNF boot metadata, IRX inventory and extraction", "ACTIVE · ON DEVICE", Violet)
         ToolCard(Icons.Filled.Archive, "Archives & data", "ZIP inspection and structured file extraction", "BASIC IMPORT", Amber)
         Card(colors = CardDefaults.cardColors(containerColor = Panel), shape = RoundedCornerShape(16.dp)) {
             Row(Modifier.padding(15.dp), verticalAlignment = Alignment.CenterVertically) {
                 androidx.compose.material3.Icon(Icons.Filled.Info, null, tint = Muted)
                 Spacer(Modifier.width(10.dp))
-                Text("All three engines run on-device. ISO extraction streams file data without loading the whole image; ELF parsing supports both classes and byte orders. Instruction disassembly and C/C++ reconstruction are not included yet.", color = Muted, fontSize = 11.sp, lineHeight = 17.sp)
+                Text("JADX, ISO 9660, ELF analysis and Capstone disassembly run on-device. PS2 mode uses a MIPS III baseline; unsupported R5900 MMI / COP2 encodings are marked and preserved as raw words.", color = Muted, fontSize = 11.sp, lineHeight = 17.sp)
             }
         }
     }
@@ -908,7 +954,7 @@ private fun SettingsScreen(storageReady: Boolean, storagePath: String, onRequest
         Card(colors = CardDefaults.cardColors(containerColor = Panel), shape = RoundedCornerShape(18.dp)) {
             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text("About DecompileKIX", color = White, fontWeight = FontWeight.Bold)
-                Text("Version 0.3.0 • Android workspace", color = Muted, fontSize = 12.sp)
+                Text("Version 0.4.0 • Android workspace", color = Muted, fontSize = 12.sp)
                 Text("Built for local file inspection and reverse-engineering workflows.", color = Muted, fontSize = 12.sp, lineHeight = 18.sp)
             }
         }

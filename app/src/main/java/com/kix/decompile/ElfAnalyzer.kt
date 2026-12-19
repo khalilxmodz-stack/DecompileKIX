@@ -283,6 +283,275 @@ object ElfAnalyzer {
         }
     }
 
+
+    private data class DisassemblyRange(
+        val name: String,
+        val fileOffset: Long,
+        val virtualAddress: Long,
+        val size: Long
+    )
+
+    /**
+     * Disassemble executable ELF load segments (or SHF_EXECINSTR sections when
+     * program headers are absent). Data is read in bounded chunks and written
+     * incrementally so large game executables do not need to fit in memory.
+     */
+    fun disassembleExecutable(input: File, outputDirectory: File): String {
+        require(input.isFile) { "The imported ELF file is missing." }
+        check(NativeCapstone.isAvailable) {
+            "Capstone native engine is not available for this device ABI."
+        }
+
+        RandomAccessFile(input, "r").use { raf ->
+            require(raf.length() >= 52) { "File is too short to contain an ELF header." }
+            val ident = readAt(raf, 0, 16)
+            require(
+                ident[0] == 0x7f.toByte() &&
+                    ident[1] == 'E'.code.toByte() &&
+                    ident[2] == 'L'.code.toByte() &&
+                    ident[3] == 'F'.code.toByte()
+            ) { "This file does not have the ELF magic signature." }
+
+            val elfClass = ident[4].toInt() and 0xff
+            val encoding = ident[5].toInt() and 0xff
+            require(elfClass == 1 || elfClass == 2) { "Unsupported ELF class: $elfClass." }
+            require(encoding == 1 || encoding == 2) { "Unsupported ELF byte order: $encoding." }
+            val is64 = elfClass == 2
+            val littleEndian = encoding == 1
+            val headerSize = if (is64) 64 else 52
+            require(raf.length() >= headerSize) { "Truncated ELF header." }
+            val header = readAt(raf, 0, headerSize)
+            val machine = u16(header, 18, littleEndian)
+            val programOffset = if (is64) u64(header, 32, littleEndian) else u32(header, 28, littleEndian)
+            val sectionOffset = if (is64) u64(header, 40, littleEndian) else u32(header, 32, littleEndian)
+            val entryPoint = if (is64) u64(header, 24, littleEndian) else u32(header, 24, littleEndian)
+            val programEntrySize = u16(header, if (is64) 54 else 42, littleEndian)
+            val programCount = u16(header, if (is64) 56 else 44, littleEndian)
+            val sectionEntrySize = u16(header, if (is64) 58 else 46, littleEndian)
+            val sectionCount = u16(header, if (is64) 60 else 48, littleEndian)
+            val minimumProgramSize = if (is64) 56 else 32
+            val minimumSectionSize = if (is64) 64 else 40
+
+            // Capstone 6 architecture IDs and mode flags.
+            val architecture: Int
+            val architectureName: String
+            val baseMode: Int
+            when (machine) {
+                3 -> {
+                    architecture = 4 // CS_ARCH_X86
+                    architectureName = if (is64) "x86-64" else "x86"
+                    baseMode = if (is64) (1 shl 3) else (1 shl 2)
+                }
+                8 -> {
+                    architecture = 3 // CS_ARCH_MIPS
+                    architectureName = "MIPS III · PS2 / R5900 baseline"
+                    baseMode = 1 shl 11 // CS_MODE_MIPS3 in Capstone 6
+                }
+                20, 21 -> {
+                    architecture = 5 // CS_ARCH_PPC
+                    architectureName = if (machine == 21 || is64) "PowerPC64" else "PowerPC"
+                    baseMode = if (machine == 21 || is64) (1 shl 3) else (1 shl 2)
+                }
+                40 -> {
+                    architecture = 0 // CS_ARCH_ARM
+                    architectureName = "ARM"
+                    baseMode = 0
+                }
+                183 -> {
+                    architecture = 1 // CS_ARCH_AARCH64
+                    architectureName = "AArch64"
+                    baseMode = 0
+                }
+                243 -> {
+                    architecture = 15 // CS_ARCH_RISCV
+                    architectureName = if (is64) "RISC-V 64" else "RISC-V 32"
+                    baseMode = if (is64) (1 shl 3) else (1 shl 2)
+                }
+                else -> throw IllegalArgumentException(
+                    "Capstone integration currently supports x86, x86-64, MIPS, PowerPC, ARM, AArch64 and RISC-V. ELF machine $machine is not mapped yet."
+                )
+            }
+            val endianMode = if (littleEndian) 0 else (1 shl 31)
+            val mode = baseMode or endianMode
+
+            val ranges = mutableListOf<DisassemblyRange>()
+            if (programCount > 0 && programEntrySize >= minimumProgramSize &&
+                validTable(raf.length(), programOffset, programEntrySize, programCount)
+            ) {
+                for (index in 0 until minOf(programCount, MAX_SEGMENTS)) {
+                    val offset = programOffset + index.toLong() * programEntrySize
+                    val raw = readAt(raf, offset, minimumProgramSize)
+                    val segment = parseSegment(raw, index, is64, littleEndian)
+                    if (segment.type == 1L && (segment.flags and 1L) != 0L &&
+                        segment.fileSize > 0 &&
+                        validRange(raf.length(), segment.offset, segment.fileSize)
+                    ) {
+                        ranges.add(
+                            DisassemblyRange(
+                                "PT_LOAD#$index",
+                                segment.offset,
+                                segment.virtualAddress,
+                                segment.fileSize
+                            )
+                        )
+                    }
+                }
+            }
+
+            if (ranges.isEmpty() && sectionCount > 0 &&
+                sectionEntrySize >= minimumSectionSize &&
+                validTable(raf.length(), sectionOffset, sectionEntrySize, sectionCount)
+            ) {
+                for (index in 0 until minOf(sectionCount, MAX_SECTIONS)) {
+                    val offset = sectionOffset + index.toLong() * sectionEntrySize
+                    val section = parseSection(
+                        readAt(raf, offset, minimumSectionSize), index, is64, littleEndian
+                    )
+                    if ((section.flags and 4L) != 0L && section.type != 8L &&
+                        section.size > 0 &&
+                        validRange(raf.length(), section.offset, section.size)
+                    ) {
+                        ranges.add(
+                            DisassemblyRange(
+                                section.name.ifBlank { "EXEC_SECTION#$index" },
+                                section.offset,
+                                section.address,
+                                section.size
+                            )
+                        )
+                    }
+                }
+            }
+
+            require(ranges.isNotEmpty()) {
+                "No executable PT_LOAD segment or SHF_EXECINSTR section was found in this ELF."
+            }
+            if (!outputDirectory.exists() && !outputDirectory.mkdirs()) {
+                throw IllegalStateException("Could not create the ELF output directory.")
+            }
+
+            val assemblyFile = File(outputDirectory, "disassembly.asm")
+            val summaryFile = File(outputDirectory, "disassembly-summary.txt")
+            val maximumBytes = 16L * 1024L * 1024L
+            val chunkSize = 64 * 1024
+            var totalBytes = 0L
+            var instructionRows = 0L
+            var rawRows = 0L
+            var wasLimited = false
+
+            assemblyFile.bufferedWriter(Charsets.UTF_8).use { writer ->
+                writer.appendLine("; DecompileKIX · Capstone Assembly Listing")
+                writer.appendLine("; Capstone ${NativeCapstone.version()}")
+                writer.appendLine("; Input: ${input.name}")
+                writer.appendLine("; Architecture: $architectureName")
+                writer.appendLine("; ELF class: ${if (is64) "ELF64" else "ELF32"}")
+                writer.appendLine("; Byte order: ${if (littleEndian) "Little-endian" else "Big-endian"}")
+                writer.appendLine("; Entry point: 0x${hex(entryPoint, if (is64) 16 else 8)}")
+                if (machine == 8) {
+                    writer.appendLine("; PS2 note: MIPS III baseline selected for R5900-era ELF files.")
+                    writer.appendLine("; R5900-specific MMI and COP2/VU encodings not decoded by Capstone are retained as .word.")
+                }
+                writer.appendLine("; Unknown/data bytes are preserved; no input bytes are modified.")
+                writer.appendLine()
+
+                for (range in ranges) {
+                    if (totalBytes >= maximumBytes) {
+                        wasLimited = true
+                        break
+                    }
+                    writer.appendLine()
+                    writer.appendLine("; ===== ${range.name} | file+0x${hex(range.fileOffset)} | VA 0x${hex(range.virtualAddress)} | ${range.size} bytes =====")
+
+                    var segmentOffset = 0L
+                    while (segmentOffset < range.size && totalBytes < maximumBytes) {
+                        var amount = minOf(
+                            chunkSize.toLong(),
+                            range.size - segmentOffset,
+                            maximumBytes - totalBytes
+                        ).toInt()
+                        if (machine == 8 && amount > 4 && segmentOffset + amount < range.size) {
+                            amount -= amount % 4
+                        }
+                        if (amount <= 0) break
+
+                        val block = readAt(raf, range.fileOffset + segmentOffset, amount)
+                        val decoded = NativeCapstone.disassemble(
+                            bytes = block,
+                            address = range.virtualAddress + segmentOffset,
+                            architecture = architecture,
+                            mode = mode,
+                            maxInstructions = 70000
+                        )
+                        for (line in decoded.lineSequence()) {
+                            if (line.isBlank()) continue
+                            if (line.startsWith("#")) {
+                                writer.appendLine("; $line")
+                                continue
+                            }
+                            val fields = line.split('\t', limit = 6)
+                            if (fields.size < 6) {
+                                writer.appendLine("; $line")
+                                continue
+                            }
+                            val address = fields[0]
+                            val bytes = fields[1]
+                            val mnemonic = fields[2]
+                            val operands = fields[3]
+                            val kind = fields[4]
+                            writer.append(address)
+                                .append("  ")
+                                .append(bytes.padEnd(24))
+                                .append("  ")
+                                .append(mnemonic.padEnd(10))
+                                .append(' ')
+                                .append(operands)
+                            if (kind != "INSN") writer.append(" ; DATA / unsupported")
+                            writer.newLine()
+                            if (kind == "INSN") instructionRows++ else rawRows++
+                        }
+
+                        segmentOffset += amount.toLong()
+                        totalBytes += amount.toLong()
+                    }
+                    if (segmentOffset < range.size) wasLimited = true
+                }
+                if (wasLimited) {
+                    writer.appendLine()
+                    writer.appendLine("; SAFETY LIMIT: listing stopped after $maximumBytes executable bytes.")
+                }
+            }
+
+            val summary = buildString {
+                appendLine("DecompileKIX · CAPSTONE DISASSEMBLY")
+                appendLine("==================================")
+                appendLine("Input: ${input.name}")
+                appendLine("Engine: Capstone ${NativeCapstone.version()}")
+                appendLine("Architecture: $architectureName")
+                appendLine("Mode: ${if (machine == 8) "MIPS III baseline (PS2-oriented)" else "ELF machine auto-detected"}")
+                appendLine("Endianness: ${if (littleEndian) "Little-endian" else "Big-endian"}")
+                appendLine("Entry point: 0x${hex(entryPoint, if (is64) 16 else 8)}")
+                appendLine("Executable regions: ${ranges.size}")
+                ranges.forEach {
+                    appendLine("- ${it.name}: file offset 0x${hex(it.fileOffset)}, VA 0x${hex(it.virtualAddress)}, ${it.size} bytes")
+                }
+                appendLine("Disassembled bytes: $totalBytes")
+                appendLine("Decoded instructions: $instructionRows")
+                appendLine("Raw/unknown data rows: $rawRows")
+                appendLine("Safety limit reached: $wasLimited")
+                appendLine("Assembly: ${assemblyFile.absolutePath}")
+                if (machine == 8) {
+                    appendLine()
+                    appendLine("PS2 R5900 compatibility")
+                    appendLine("- Standard MIPS III instructions are passed to Capstone in little-endian mode for typical PS2 ELF files.")
+                    appendLine("- Unrecognized words are kept as .word and annotated as possible MMI or COP2/VU instructions.")
+                    appendLine("- This preserves bytes and addresses, but is not a complete replacement for a dedicated Emotion Engine/R5900 decoder.")
+                }
+            }
+            summaryFile.writeText(summary, Charsets.UTF_8)
+            return "Capstone disassembly complete: $instructionRows instructions, $rawRows raw/unknown rows, $totalBytes bytes. Saved to output/elf/disassembly.asm."
+        }
+    }
+
     private fun parseSection(raw: ByteArray, index: Int, is64: Boolean, le: Boolean): Section {
         return if (is64) {
             Section(index, u32(raw, 0, le), u32(raw, 4, le), u64(raw, 8, le),
