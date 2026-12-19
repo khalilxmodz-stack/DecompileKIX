@@ -411,7 +411,7 @@ internal object R5900Decoder {
         val upperText = if (immediate) "I = 0x" + String.format(Locale.ROOT, "%08X", lowerWord.toLong() and 0xFFFFFFFFL)
             else decodeVuUpper(upperWord) ?: "upper .word 0x" + String.format(Locale.ROOT, "%08X", upperWord.toLong() and 0xFFFFFFFFL)
         val lowerText = if (immediate) "lower nop" else
-            decodeVuLower(0x80000000.toInt() or (lowerWord and 0x01FFFFFF), address)
+            decodeVuLower(lowerWord, address)
                 ?: "lower .word 0x" + String.format(Locale.ROOT, "%08X", lowerWord.toLong() and 0xFFFFFFFFL)
         val flags = buildList {
             if ((upperWord and 0x40000000) != 0) add("E")
@@ -433,7 +433,7 @@ internal object R5900Decoder {
             }
             else -> false
         }
-        val lowerKnown = decodeVuLower(0x80000000.toInt() or (lowerWord and 0x01FFFFFF), 0L) != null
+        val lowerKnown = decodeVuLower(lowerWord, 0L) != null
         return upperKnown || lowerKnown
     }
 
