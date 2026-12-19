@@ -590,6 +590,8 @@ private fun ProjectDetails(
         (extension == "BIN" && importedInput?.let { Iso9660Engine.supports(it) } == true)
     val canAnalyzeElf = extension in setOf("ELF", "SO", "IRX", "PRX", "O") ||
         (extension == "BIN" && importedInput?.let { ElfAnalyzer.supports(it) } == true)
+    val canDisassemble = canAnalyzeElf &&
+        importedInput?.let { ElfAnalyzer.supportsDisassembly(it) } == true
     val sourceFiles = remember(project.folderPath, refreshToken) {
         listSourceFiles(File(project.folderPath, "output/jadx/sources"))
     }
@@ -660,7 +662,7 @@ private fun ProjectDetails(
                 onClick = onDecompile
             )
         }
-        if (canAnalyzeElf) {
+        if (canDisassemble) {
             EngineActionCard(
                 title = "Capstone · Assembly disassembler",
                 description = "Disassemble executable ELF segments into address-labelled Assembly. MIPS ELF files use the MIPS III baseline for PS2 Emotion Engine analysis; unknown R5900 MMI / COP2 words are preserved as .word.",
@@ -911,14 +913,14 @@ private fun ToolsScreen() {
     ) {
         PageHeading("Analysis tools", "A modular toolbox for different binary formats.")
         ToolCard(Icons.Filled.Android, "APK / DEX", "JADX: Java source and Android resource decompilation", "ACTIVE · ON DEVICE", Mint)
-        ToolCard(Icons.Filled.Memory, "ELF / Native", "ELF parser + Capstone Assembly for MIPS/PS2, ARM, x86, PowerPC and RISC-V", "ACTIVE · ON DEVICE", Sky)
+        ToolCard(Icons.Filled.Memory, "ELF / Native", "ELF metadata analysis + compact Capstone MIPS III Assembly backend for PS2", "ACTIVE · ON DEVICE", Sky)
         ToolCard(Icons.Filled.DiscFull, "ISO / Disk image", "ISO 9660 tree, SYSTEM.CNF boot metadata, IRX inventory and extraction", "ACTIVE · ON DEVICE", Violet)
         ToolCard(Icons.Filled.Archive, "Archives & data", "ZIP inspection and structured file extraction", "BASIC IMPORT", Amber)
         Card(colors = CardDefaults.cardColors(containerColor = Panel), shape = RoundedCornerShape(16.dp)) {
             Row(Modifier.padding(15.dp), verticalAlignment = Alignment.CenterVertically) {
                 androidx.compose.material3.Icon(Icons.Filled.Info, null, tint = Muted)
                 Spacer(Modifier.width(10.dp))
-                Text("JADX, ISO 9660, ELF analysis and Capstone disassembly run on-device. PS2 mode uses a MIPS III baseline; unsupported R5900 MMI / COP2 encodings are marked and preserved as raw words.", color = Muted, fontSize = 11.sp, lineHeight = 17.sp)
+                Text("JADX, ISO 9660 and ELF metadata analysis run on-device. The compact Capstone build decodes MIPS III for PS2-oriented ELF files; unsupported R5900 MMI / COP2 encodings are preserved as raw words.", color = Muted, fontSize = 11.sp, lineHeight = 17.sp)
             }
         }
     }

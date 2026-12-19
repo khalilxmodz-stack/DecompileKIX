@@ -64,6 +64,22 @@ object ElfAnalyzer {
         }.getOrDefault(false)
     }
 
+    fun supportsDisassembly(file: File): Boolean {
+        if (!file.isFile || file.length() < 52) return false
+        return runCatching {
+            RandomAccessFile(file, "r").use { raf ->
+                val ident = readAt(raf, 0, 20)
+                val validMagic = ident[0] == 0x7f.toByte() &&
+                    ident[1] == 'E'.code.toByte() &&
+                    ident[2] == 'L'.code.toByte() &&
+                    ident[3] == 'F'.code.toByte()
+                val encoding = ident[5].toInt() and 0xff
+                if (!validMagic || encoding !in 1..2) return@use false
+                u16(ident, 18, encoding == 1) == 8 // EM_MIPS
+            }
+        }.getOrDefault(false)
+    }
+
     fun analyze(input: File, outputDirectory: File): String {
         require(input.isFile) { "The imported ELF file is missing." }
         RandomAccessFile(input, "r").use { raf ->
@@ -332,45 +348,14 @@ object ElfAnalyzer {
             val minimumProgramSize = if (is64) 56 else 32
             val minimumSectionSize = if (is64) 64 else 40
 
-            // Capstone 6 architecture IDs and mode flags.
-            val architecture: Int
-            val architectureName: String
-            val baseMode: Int
-            when (machine) {
-                3 -> {
-                    architecture = 4 // CS_ARCH_X86
-                    architectureName = if (is64) "x86-64" else "x86"
-                    baseMode = if (is64) (1 shl 3) else (1 shl 2)
-                }
-                8 -> {
-                    architecture = 3 // CS_ARCH_MIPS
-                    architectureName = "MIPS III · PS2 / R5900 baseline"
-                    baseMode = 1 shl 11 // CS_MODE_MIPS3 in Capstone 6
-                }
-                20, 21 -> {
-                    architecture = 5 // CS_ARCH_PPC
-                    architectureName = if (machine == 21 || is64) "PowerPC64" else "PowerPC"
-                    baseMode = if (machine == 21 || is64) (1 shl 3) else (1 shl 2)
-                }
-                40 -> {
-                    architecture = 0 // CS_ARCH_ARM
-                    architectureName = "ARM"
-                    baseMode = 0
-                }
-                183 -> {
-                    architecture = 1 // CS_ARCH_AARCH64
-                    architectureName = "AArch64"
-                    baseMode = 0
-                }
-                243 -> {
-                    architecture = 15 // CS_ARCH_RISCV
-                    architectureName = if (is64) "RISC-V 64" else "RISC-V 32"
-                    baseMode = if (is64) (1 shl 3) else (1 shl 2)
-                }
-                else -> throw IllegalArgumentException(
-                    "Capstone integration currently supports x86, x86-64, MIPS, PowerPC, ARM, AArch64 and RISC-V. ELF machine $machine is not mapped yet."
-                )
+            // The compact native build enables only Capstone MIPS.
+            // This is the intended backend for PlayStation 2 ELF executables.
+            require(machine == 8) {
+                "This APK bundles the MIPS Capstone backend only. ELF metadata analysis remains available for other architectures."
             }
+            val architecture = 3 // CS_ARCH_MIPS
+            val architectureName = "MIPS III · PlayStation 2 / Emotion Engine"
+            val baseMode = 1 shl 11 // CS_MODE_MIPS3 in Capstone 6
             val endianMode = if (littleEndian) 0 else (1 shl 31)
             val mode = baseMode or endianMode
 

@@ -10,20 +10,20 @@ DecompileKIX is an Android reverse-engineering workspace. Each imported file get
 - On-device JADX decompilation for APK, DEX, AAB, APKS, XAPK, JAR and ZIP.
 - ISO 9660 inspection and extraction, including SYSTEM.CNF / BOOT2 and IRX inventory.
 - ELF32 / ELF64 metadata, segments, sections, symbols and CRC analysis.
-- **Capstone native disassembler** for MIPS, x86, ARM, AArch64, PowerPC and RISC-V ELF executable regions.
-- Native libraries are built for `armeabi-v7a`, `arm64-v8a`, `x86` and `x86_64`.
+- **Capstone native MIPS disassembler** for PlayStation 2 / Emotion Engine ELF executable regions.
+- Compact MIPS decoder libraries are built for `armeabi-v7a`, `arm64-v8a`, `x86` and `x86_64` (these are app CPU ABIs, not the ELF target architecture).
 
 Workspace: `/storage/emulated/0/decompileKIX/FILES/`.
 
 ## Capstone Assembly disassembler
 
-The project builds the official Capstone engine from the pinned upstream tag **6.0.0-Alpha11** using Android NDK and CMake. A small JNI bridge exposes the C API to Kotlin. Capstone is built as a static library and linked into the app's `libkixcapstone.so`; no network access is required at runtime.
+The project builds the official Capstone engine from the pinned upstream tag **6.0.0-Alpha11** using Android NDK and CMake. The native build enables only Capstone's MIPS backend to keep the downloaded APK smaller. A small JNI bridge exposes the C API to Kotlin. Capstone is built as a static library and linked into the app's `libkixcapstone.so`; no network access is required at runtime.
 
-For an ELF / SO / IRX / PRX project, select **Disassemble to Assembly**. The engine:
+For a MIPS ELF / SO / IRX / PRX project, select **Disassemble to Assembly**. The Capstone button appears only for ELF files whose `e_machine` is MIPS (EM_MIPS). Non-MIPS ELF files still receive their normal metadata report. The engine:
 
 - Reads ELF program headers and selects executable `PT_LOAD` segments (`PF_X`).
 - Falls back to executable `SHF_EXECINSTR` sections if executable load segments are unavailable.
-- Detects the ELF machine, class and endianness, then selects an appropriate Capstone architecture/mode.
+- Detects ELF class and endianness, then selects Capstone MIPS III with the matching byte order.
 - Emits instruction addresses, original bytes, mnemonic and operands.
 - Preserves unknown instructions / data as `.word` on MIPS or `.byte` on other architectures instead of silently dropping those bytes.
 - Processes executable bytes in 64 KiB chunks and caps a single listing at 16 MiB to bound memory and processing time.
@@ -33,7 +33,7 @@ For an ELF / SO / IRX / PRX project, select **Disassemble to Assembly**. The eng
 
 For ELF machine MIPS (EM_MIPS), DecompileKIX selects Capstone's MIPS III mode with the ELF's endianness. This is the generic MIPS baseline used to decode standard MIPS III instructions found in PS2-era executables.
 
-The PS2 Emotion Engine R5900 also has custom multimedia (MMI) and COP2 / Vector Unit instruction encodings. These are not all part of generic MIPS III. When Capstone cannot decode such a word, DecompileKIX keeps the exact 32-bit word in the listing as `.word` and labels possible MMI / COP2-VU encodings. This release is therefore a useful MIPS/PS2 Assembly viewer, but it is **not yet a complete R5900-specific decoder for every MMI/VU opcode**. It does not execute code, rebuild a game, or turn Assembly into original C/C++ source.
+The PS2 Emotion Engine R5900 also has custom multimedia (MMI) and COP2 / Vector Unit instruction encodings. These are not all part of generic MIPS III. When Capstone cannot decode such a word, DecompileKIX keeps the exact 32-bit word in the listing as `.word` and labels possible MMI / COP2-VU encodings. This release is therefore a focused MIPS/PS2 Assembly viewer, but it is **not yet a complete R5900-specific decoder for every MMI/VU opcode**. It does not execute code, rebuild a game, or turn Assembly into original C/C++ source.
 
 ### Output example
 
@@ -67,7 +67,7 @@ The ELF parser supports ELF32 / ELF64 and both byte orders. It parses load segme
 - Java 17
 - Android NDK 27.2.12479018
 - CMake 3.22.1
-- Capstone 6.0.0-Alpha11 (pinned upstream tag)
+- Capstone 6.0.0-Alpha11 (pinned upstream tag; MIPS backend enabled)
 - Jetpack Compose + JNI
 
 GitHub Actions installs the required NDK/CMake versions, builds all four ABIs, assembles the debug APK and uploads `DecompileKIX-debug`.
