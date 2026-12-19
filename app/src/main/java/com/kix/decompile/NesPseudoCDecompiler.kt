@@ -219,6 +219,8 @@ internal object NesPseudoCDecompiler {
     private fun operandValue(operand: String): Int =
         Regex("\\$([0-9A-Fa-f]+)").find(operand)?.groupValues?.getOrNull(1)?.toIntOrNull(16) ?: 0
 
+    private fun hex(value: Int, width: Int): String = hex(value.toLong(), width)
+
     private fun hex(value: Long, width: Int): String =
         java.lang.Long.toHexString(value).uppercase(Locale.ROOT).padStart(width, '0')
 }
