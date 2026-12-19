@@ -7,51 +7,84 @@ import java.util.Locale
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
 
-/** Builds a small text-only archive that is easy to attach or share. */
+/** Creates a selectable, text-only share archive with per-file and total-size limits. */
 internal object AnalysisSharePack {
-    private const val MAX_FILES = 600
-    private const val MAX_TOTAL_BYTES = 32L * 1024L * 1024L
+    private const val MAX_FILES = 240
+    private const val MAX_TOTAL_BYTES = 12L * 1024L * 1024L
+    private const val MAX_SINGLE_FILE_BYTES = 1500L * 1024L
     private val allowed = setOf("txt", "asm", "c", "h", "md", "json")
 
-    fun create(projectFolder: File): File {
+    data class ShareCandidate(
+        val relativePath: String,
+        val sizeBytes: Long
+    )
+
+    fun listCandidates(projectFolder: File): List<ShareCandidate> {
         val outputRoot = File(projectFolder, "output")
         require(outputRoot.isDirectory) { "Run an analyzer first; no output folder exists yet." }
-        val destination = File(outputRoot, "analysis-share.zip")
-        val canonicalDestination = destination.canonicalFile
-        val files = outputRoot.walkTopDown()
+        val canonicalRoot = outputRoot.canonicalFile
+        return outputRoot.walkTopDown()
             .filter { file ->
-                file.isFile &&
-                    file.canonicalFile != canonicalDestination &&
-                    file.extension.lowercase(Locale.ROOT) in allowed
+                if (!file.isFile || file.extension.lowercase(Locale.ROOT) !in allowed) return@filter false
+                val canonical = runCatching { file.canonicalFile }.getOrNull() ?: return@filter false
+                val insideRoot = canonical.path.startsWith(canonicalRoot.path + File.separator)
+                val size = file.length()
+                insideRoot && size in 1..MAX_SINGLE_FILE_BYTES
             }
-            .take(MAX_FILES + 1)
+            .map { file ->
+                ShareCandidate(
+                    relativePath = file.relativeTo(outputRoot).invariantSeparatorsPath,
+                    sizeBytes = file.length()
+                )
+            }
+            .sortedBy { it.relativePath.lowercase(Locale.ROOT) }
+            .take(MAX_FILES)
             .toList()
-        require(files.isNotEmpty()) { "No text reports, Assembly or pseudo-C files were found." }
+    }
 
+    fun create(projectFolder: File, selectedRelativePaths: Set<String>): File {
+        require(selectedRelativePaths.isNotEmpty()) { "Select at least one report, Assembly, or C file." }
+        val outputRoot = File(projectFolder, "output")
+        require(outputRoot.isDirectory) { "Run an analyzer first; no output folder exists yet." }
+        val candidates = listCandidates(projectFolder).associateBy { it.relativePath }
+        val selected = selectedRelativePaths.mapNotNull { candidates[it] }
+        require(selected.isNotEmpty()) { "The selected files are no longer available. Reopen the file selector." }
+
+        val destination = File(outputRoot, "analysis-share.zip")
+        val canonicalRoot = outputRoot.canonicalFile
         var writtenFiles = 0
         var totalBytes = 0L
+        val included = mutableListOf<String>()
+        val skipped = mutableListOf<String>()
+
         destination.parentFile?.let { if (!it.exists()) it.mkdirs() }
         ZipOutputStream(FileOutputStream(destination)).use { zip ->
             val readme = buildString {
-                appendLine("DecompileKIX · SHARE PACK")
-                appendLine("=========================")
-                appendLine("This archive contains text reports, Assembly listings and generated pseudo-C.")
-                appendLine("Raw game ROMs, ISOs, ELF files, extracted media and binary microcode are excluded.")
-                appendLine("Pseudo-C is an approximation produced from machine instructions; it is not original source.")
-                appendLine("The app keeps the original imported game file in the project input folder.")
+                appendLine("DecompileKIX · SELECTABLE SHARE PACK")
+                appendLine("====================================")
+                appendLine("Contains only selected text reports, reachable Assembly, and generated pseudo-C.")
+                appendLine("Raw ROM/ISO/ELF inputs, extracted binary assets and microcode files are excluded.")
+                appendLine("Pseudo-C is an instruction-level approximation, not the original game's source.")
+                appendLine("The app keeps the imported original file in the project input folder.")
                 appendLine()
-                appendLine("Included files:")
             }
             zip.putNextEntry(ZipEntry("SHARE-PACK-README.txt"))
             zip.write(readme.toByteArray(Charsets.UTF_8))
             zip.closeEntry()
 
-            for (file in files) {
-                if (writtenFiles >= MAX_FILES || totalBytes >= MAX_TOTAL_BYTES) break
+            selected.forEach { candidate ->
+                val file = File(outputRoot, candidate.relativePath)
+                val canonical = runCatching { file.canonicalFile }.getOrNull()
                 val size = file.length()
-                if (size <= 0 || size > MAX_TOTAL_BYTES - totalBytes) continue
-                val relative = file.relativeTo(outputRoot).invariantSeparatorsPath
-                zip.putNextEntry(ZipEntry(relative))
+                val safe = canonical != null &&
+                    canonical.path.startsWith(canonicalRoot.path + File.separator) &&
+                    file.isFile && size in 1..MAX_SINGLE_FILE_BYTES
+                if (!safe || writtenFiles >= MAX_FILES || size > MAX_TOTAL_BYTES - totalBytes) {
+                    skipped.add(candidate.relativePath)
+                    return@forEach
+                }
+
+                zip.putNextEntry(ZipEntry(candidate.relativePath))
                 FileInputStream(file).use { input ->
                     val buffer = ByteArray(32 * 1024)
                     while (true) {
@@ -61,19 +94,28 @@ internal object AnalysisSharePack {
                     }
                 }
                 zip.closeEntry()
+                included.add(candidate.relativePath)
                 writtenFiles++
                 totalBytes += size
             }
 
-            val footer = buildString {
+            val index = buildString {
+                appendLine("DECOMPILEKIX SHARE PACK INDEX")
+                appendLine("Files included: " + writtenFiles)
+                appendLine("Uncompressed file bytes: " + totalBytes)
+                appendLine("Per-file limit: " + MAX_SINGLE_FILE_BYTES + " bytes")
+                appendLine("Total uncompressed limit: " + MAX_TOTAL_BYTES + " bytes")
                 appendLine()
-                appendLine("Files included: $writtenFiles")
-                appendLine("Uncompressed text bytes: $totalBytes")
-                if (files.size > MAX_FILES) appendLine("File limit reached; some reports were omitted.")
-                if (totalBytes >= MAX_TOTAL_BYTES) appendLine("Size limit reached; some reports were omitted.")
+                appendLine("Included:")
+                included.forEach { appendLine("- " + it) }
+                if (skipped.isNotEmpty()) {
+                    appendLine()
+                    appendLine("Skipped because of size, safety, or archive limits:")
+                    skipped.forEach { appendLine("- " + it) }
+                }
             }
             zip.putNextEntry(ZipEntry("SHARE-PACK-INDEX.txt"))
-            zip.write(footer.toByteArray(Charsets.UTF_8))
+            zip.write(index.toByteArray(Charsets.UTF_8))
             zip.closeEntry()
         }
         return destination
