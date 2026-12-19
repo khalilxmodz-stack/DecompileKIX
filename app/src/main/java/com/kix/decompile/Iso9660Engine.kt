@@ -123,6 +123,14 @@ object Iso9660Engine {
                         it.name.equals(path.substringAfterLast('/'), ignoreCase = true)
                 }
             }
+            val bootLabel = bootKey ?: "BOOT/BOOT2"
+            val bootValue = bootLine ?: "not present"
+            val bootFamily = when (bootKey) {
+                "BOOT" -> "PlayStation 1-style BOOT"
+                "BOOT2" -> "PlayStation 2-style BOOT2"
+                else -> "not identified"
+            }
+            val bootEntryLabel = bootEntry?.path ?: if (bootPath != null) "not found in disc tree" else "not identified"
             val irxFiles = allFiles.filter { it.name.endsWith(".IRX", ignoreCase = true) }
 
             val extractRoot = File(outputDirectory, "files")
@@ -209,9 +217,9 @@ object Iso9660Engine {
                     appendLine("SYSTEM.CNF: not found (this may be a non-console or data-only ISO).")
                 } else {
                     appendLine("SYSTEM.CNF: found")
-                    appendLine("${bootKey ?: "BOOT/BOOT2"}: ${bootLine ?: "not present"}")
-                    appendLine("Disc boot family: ${if (bootKey == "BOOT") "PlayStation 1-style BOOT" else if (bootKey == "BOOT2") "PlayStation 2-style BOOT2" else "not identified"}")
-                    appendLine("Boot ELF: ${bootEntry?.path ?: if (bootPath != null) "not found in disc tree" else "not identified"}")
+                    appendLine("$bootLabel: $bootValue")
+                    appendLine("Disc boot family: $bootFamily")
+                    appendLine("Boot executable: $bootEntryLabel")
                     bootPath?.let { appendLine("Boot path: $it") }
                     Regex("(?im)^\\s*(VER|VMODE)\\s*=\\s*(.+?)\\s*$").findAll(cnfText)
                         .forEach { appendLine("${it.groupValues[1].uppercase(Locale.ROOT)}: ${it.groupValues[2].trim()}") }
