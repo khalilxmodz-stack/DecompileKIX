@@ -71,8 +71,8 @@ internal object NesPseudoCDecompiler {
                             if (cBank != bank) {
                                 if (cBank >= 0) c.appendLine("    return;").appendLine("}").appendLine()
                                 cBank = bank
-                                c.appendLine("/* PRG bank $cBank · base 0x§{hex(currentBase, 4)} */")
-                                c.appendLine("void nes_prg_bank_§{cBank.toString().padStart(2, '0')}(nes_cpu_t *cpu) {")
+                                c.appendLine("/* PRG bank $cBank · base 0x${hex(currentBase, 4)} */")
+                                c.appendLine("void nes_prg_bank_${cBank.toString().padStart(2, '0')}(nes_cpu_t *cpu) {")
                             }
                             return@forEach
                         }
@@ -87,7 +87,7 @@ internal object NesPseudoCDecompiler {
                             ConsoleRomAnalyzer.modeForOpcode(bytes[0]))
 
                         val partNumber = offset / PART_BYTES
-                        val key = "bank-§{bank.toString().padStart(2, '0')}-part-$partNumber"
+                        val key = "bank-${bank.toString().padStart(2, '0')}-part-$partNumber"
                         if (key != partKey) {
                             partWriter?.close()
                             partKey = key
@@ -95,18 +95,18 @@ internal object NesPseudoCDecompiler {
                             partNames.add("nes-asm-parts/$name")
                             partWriter = File(parts, name).bufferedWriter(Charsets.UTF_8)
                             partWriter!!.appendLine("; DecompileKIX · split NES Assembly")
-                            partWriter!!.appendLine("; Bank $bank · CPU base 0x§{hex(currentBase, 4)}")
-                            partWriter!!.appendLine("; PRG chunk starts at 0x§{hex((partNumber * PART_BYTES).toLong(), 4)}")
+                            partWriter!!.appendLine("; Bank $bank · CPU base 0x${hex(currentBase, 4)}")
+                            partWriter!!.appendLine("; PRG chunk starts at 0x${hex((partNumber * PART_BYTES).toLong(), 4)}")
                             partWriter!!.appendLine()
                         }
-                        partWriter!!.append("0x§{hex(row.address, 4)}  §{row.byteText.padEnd(8)}  ")
+                        partWriter!!.append("0x${hex(row.address, 4)}  ${row.byteText.padEnd(8)}  ")
                             .append(row.mnemonic.padEnd(4))
-                            .append(if (row.operand.isBlank()) "" else " §{row.operand}")
+                            .append(if (row.operand.isBlank()) "" else " ${row.operand}")
                         partWriter!!.newLine()
                         counts[key] = (counts[key] ?: 0) + 1
 
-                        c.append("    /* 0x§{hex(row.address, 4)}  §{row.byteText}  §{row.mnemonic}")
-                            .append(if (row.operand.isBlank()) "" else " §{row.operand}")
+                        c.append("    /* 0x${hex(row.address, 4)}  ${row.byteText}  ${row.mnemonic}")
+                            .append(if (row.operand.isBlank()) "" else " ${row.operand}")
                             .appendLine(" */")
                         c.append("    ").appendLine(translate(row))
                         translated++
@@ -122,17 +122,17 @@ internal object NesPseudoCDecompiler {
             appendLine("DecompileKIX · NES OUTPUT INDEX")
             appendLine("Instruction rows translated: $translated")
             appendLine("Rows skipped: $skipped")
-            appendLine("Assembly chunks: §{partNames.size}")
-            appendLine("Pseudo-C: §{cFile.name}")
-            appendLine("Each ASM part covers at most 0x§{hex(PART_BYTES.toLong(), 4)} bytes from one PRG bank.")
+            appendLine("Assembly chunks: ${partNames.size}")
+            appendLine("Pseudo-C: ${cFile.name}")
+            appendLine("Each ASM part covers at most 0x${hex(PART_BYTES.toLong(), 4)} bytes from one PRG bank.")
             partNames.forEach { name ->
                 val key = File(name).nameWithoutExtension
-                appendLine("- $name (§{counts[key] ?: 0} rows)")
+                appendLine("- $name (${counts[key] ?: 0} rows)")
             }
             appendLine()
             appendLine("Pseudo-C uses an abstract CPU/bus model; it is not original C and is not a complete emulator.")
         }, Charsets.UTF_8)
-        return "$translated 6502 rows translated to nes-pseudocode.c; §{partNames.size} compact Assembly parts saved."
+        return "$translated 6502 rows translated to nes-pseudocode.c; ${partNames.size} compact Assembly parts saved."
     }
 
     private fun translate(row: Row): String {
@@ -140,7 +140,7 @@ internal object NesPseudoCDecompiler {
         val op = row.operand
         val value = valueExpression(row.mode, op)
         val address = addressExpression(row.mode, op)
-        val target = "0x§{hex(operandValue(op).toLong(), 4)}"
+        val target = "0x${hex(operandValue(op).toLong(), 4)}"
         return when (m) {
             "LDA" -> "cpu->a = $value;"
             "LDX" -> "cpu->x = $value;"
@@ -177,32 +177,32 @@ internal object NesPseudoCDecompiler {
             "CLD" -> "nes_flag(cpu, \"D\", 0);"
             "SED" -> "nes_flag(cpu, \"D\", 1);"
             "BPL", "BMI", "BVC", "BVS", "BCC", "BCS", "BNE", "BEQ" ->
-                "nes_branch(cpu, \"$m\", (uint16_t)$target, (uint16_t)0x§{hex((row.address + row.bytes.size) and 0xFFFF, 4)}); return;"
+                "nes_branch(cpu, \"$m\", (uint16_t)$target, (uint16_t)0x${hex((row.address + row.bytes.size) and 0xFFFF, 4)}); return;"
             "BRK" -> "nes_interrupt(cpu, \"BRK\"); return;"
             "NOP" -> "/* no operation */"
             "KIL" -> "nes_halt(cpu); return;"
             "SLO", "RLA", "SRE", "RRA", "SAX", "ANC", "ALR", "ARR", "XAA",
             "AHX", "TAS", "SHY", "SHX", "LAX", "LAS", "DCP", "AXS", "ISC" ->
-                "nes_unofficial(cpu, \"$m\", 0x§{hex(row.bytes[0].toLong(), 2)}, (uint16_t)$target);"
-            else -> "nes_unofficial(cpu, \"$m\", 0x§{hex(row.bytes[0].toLong(), 2)}, (uint16_t)$target);"
+                "nes_unofficial(cpu, \"$m\", 0x${hex(row.bytes[0].toLong(), 2)}, (uint16_t)$target);"
+            else -> "nes_unofficial(cpu, \"$m\", 0x${hex(row.bytes[0].toLong(), 2)}, (uint16_t)$target);"
         }
     }
 
     private fun valueExpression(mode: String, operand: String): String {
-        if (mode == "imm") return "0x§{hex(operandValue(operand).toLong(), 2)}"
+        if (mode == "imm") return "0x${hex(operandValue(operand).toLong(), 2)}"
         if (mode == "acc") return "cpu->a"
         val raw = operandValue(operand)
         return when (mode) {
-            "indx" -> "nes_read_indirect_x(cpu, 0x§{hex(raw.toLong(), 2)})"
-            "indy" -> "nes_read_indirect_y(cpu, 0x§{hex(raw.toLong(), 2)})"
-            else -> "nes_read8(cpu, §{addressExpression(mode, operand)})"
+            "indx" -> "nes_read_indirect_x(cpu, 0x${hex(raw.toLong(), 2)})"
+            "indy" -> "nes_read_indirect_y(cpu, 0x${hex(raw.toLong(), 2)})"
+            else -> "nes_read8(cpu, ${addressExpression(mode, operand)})"
         }
     }
 
     private fun addressExpression(mode: String, operand: String): String {
         val value = operandValue(operand)
         val width = if (mode.startsWith("zp") || mode == "indx" || mode == "indy") 2 else 4
-        val literal = "0x§{hex(value.toLong(), width)}"
+        val literal = "0x${hex(value.toLong(), width)}"
         return when (mode) {
             "zp" -> literal
             "zpx" -> "(uint8_t)($literal + cpu->x)"
