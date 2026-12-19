@@ -60,6 +60,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.NavigationBarItemDefaults
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -248,7 +249,32 @@ private fun DecompileKixApp(
                         "Analysis failed: the imported input file is missing."
                     } else {
                         val outputRoot = File(project.folderPath, "output")
-                        val extension = project.extension.uppercase(Locale.ROOT)
+                    
+    fun loadAssemblyPage(file: File, page: Int, query: String) {
+        if (assemblyLoading) return
+        scope.launch {
+            assemblyLoading = true
+            try {
+                val result = withContext(Dispatchers.IO) {
+                    readAssemblyPage(file, page, query)
+                }
+                openedFile = file
+                openedCode = ""
+                assemblyPage = page
+                assemblyPageText = result.text
+                assemblyTotalMatches = result.totalMatches
+                assemblyHasNext = result.hasNext
+            } catch (error: Exception) {
+                assemblyPageText = "Unable to read Assembly listing: ${error.message ?: error.javaClass.simpleName}"
+                assemblyTotalMatches = 0
+                assemblyHasNext = false
+            } finally {
+                assemblyLoading = false
+            }
+        }
+    }
+
+    val extension = project.extension.uppercase(Locale.ROOT)
                         when {
                             extension in setOf("ISO", "IMG", "MDF", "NRG") ||
                                 (extension == "BIN" && Iso9660Engine.supports(inputFile)) ->
@@ -581,6 +607,14 @@ private fun ProjectDetails(
     val scope = rememberCoroutineScope()
     var openedFile by remember(project.folderPath) { mutableStateOf<File?>(null) }
     var openedCode by remember(project.folderPath) { mutableStateOf("") }
+
+    var assemblyQuery by remember(project.folderPath) { mutableStateOf("") }
+    var assemblyPage by remember(project.folderPath) { mutableStateOf(0) }
+    var assemblyPageText by remember(project.folderPath) { mutableStateOf("") }
+    var assemblyTotalMatches by remember(project.folderPath) { mutableStateOf(0) }
+    var assemblyHasNext by remember(project.folderPath) { mutableStateOf(false) }
+    var assemblyLoading by remember(project.folderPath) { mutableStateOf(false) }
+
     val extension = project.extension.uppercase(Locale.ROOT)
     val importedInput = remember(project.folderPath) {
         File(project.folderPath, "input").listFiles()?.firstOrNull { it.isFile }
@@ -704,13 +738,19 @@ private fun ProjectDetails(
                         colors = CardDefaults.cardColors(containerColor = Panel),
                         shape = RoundedCornerShape(12.dp),
                         modifier = Modifier.fillMaxWidth().clickable {
-                            scope.launch {
-                                val content = withContext(Dispatchers.IO) {
-                                    runCatching { report.readText().take(32000) }
-                                        .getOrElse { "Unable to read report: ${it.message}" }
+                            if (report.extension.equals("asm", ignoreCase = true)) {
+                                assemblyQuery = ""
+                                assemblyPage = 0
+                                loadAssemblyPage(report, 0, "")
+                            } else {
+                                scope.launch {
+                                    val content = withContext(Dispatchers.IO) {
+                                        runCatching { report.readText().take(32000) }
+                                            .getOrElse { "Unable to read report: ${it.message}" }
+                                    }
+                                    openedFile = report
+                                    openedCode = content
                                 }
-                                openedFile = report
-                                openedCode = content
                             }
                         }
                     ) {
@@ -802,19 +842,85 @@ private fun ProjectDetails(
                 Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Column(Modifier.weight(1f)) {
-                            Text(if (openedFile?.extension.equals("java", ignoreCase = true)) "SOURCE PREVIEW" else "ANALYSIS PREVIEW", color = Mint, fontSize = 9.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.sp)
+                            Text(
+                                when {
+                                    openedFile?.extension.equals("asm", ignoreCase = true) -> "ASSEMBLY VIEWER"
+                                    openedFile?.extension.equals("java", ignoreCase = true) -> "SOURCE PREVIEW"
+                                    else -> "ANALYSIS PREVIEW"
+                                },
+                                color = Mint,
+                                fontSize = 9.sp,
+                                fontWeight = FontWeight.Bold,
+                                letterSpacing = 1.sp
+                            )
                             Text(openedFile?.name ?: "", color = White, fontSize = 12.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         }
-                        TextButton(onClick = { openedFile = null; openedCode = "" }) { Text("Close", color = Mint) }
+                        TextButton(onClick = {
+                            openedFile = null
+                            openedCode = ""
+                            assemblyPageText = ""
+                        }) { Text("Close", color = Mint) }
                     }
-                    Text(
-                        openedCode,
-                        color = Color(0xFFD6E1EC),
-                        fontSize = 10.sp,
-                        lineHeight = 15.sp,
-                        fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace
-                    )
-                    Text("Preview limited to the first 32,000 characters. Full source is stored on disk.", color = Muted, fontSize = 9.sp)
+
+                    if (openedFile?.extension.equals("asm", ignoreCase = true)) {
+                        OutlinedTextField(
+                            value = assemblyQuery,
+                            onValueChange = { assemblyQuery = it },
+                            modifier = Modifier.fillMaxWidth(),
+                            label = { Text("Search address, instruction, register...") },
+                            singleLine = true
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Button(
+                                onClick = { openedFile?.let { loadAssemblyPage(it, 0, assemblyQuery) } },
+                                enabled = !assemblyLoading,
+                                colors = ButtonDefaults.buttonColors(containerColor = Violet, contentColor = Ink)
+                            ) { Text("Find") }
+                            Button(
+                                onClick = { openedFile?.let { loadAssemblyPage(it, (assemblyPage - 1).coerceAtLeast(0), assemblyQuery) } },
+                                enabled = !assemblyLoading && assemblyPage > 0,
+                                colors = ButtonDefaults.buttonColors(containerColor = Panel, contentColor = White)
+                            ) { Text("Previous") }
+                            Button(
+                                onClick = { openedFile?.let { loadAssemblyPage(it, assemblyPage + 1, assemblyQuery) } },
+                                enabled = !assemblyLoading && assemblyHasNext,
+                                colors = ButtonDefaults.buttonColors(containerColor = Panel, contentColor = White)
+                            ) { Text("Next") }
+                        }
+                        Text(
+                            if (assemblyQuery.isBlank()) {
+                                "Page ${assemblyPage + 1} · ${assemblyTotalMatches} assembly lines"
+                            } else {
+                                "Page ${assemblyPage + 1} · ${assemblyTotalMatches} matching lines"
+                            },
+                            color = Muted,
+                            fontSize = 10.sp
+                        )
+                        if (assemblyLoading) {
+                            Text("Reading Assembly page...", color = Mint, fontSize = 11.sp)
+                        }
+                        Text(
+                            assemblyPageText.ifBlank { "No Assembly lines match this search." },
+                            color = Color(0xFFD6E1EC),
+                            fontSize = 10.sp,
+                            lineHeight = 15.sp,
+                            fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace
+                        )
+                        Text(
+                            "Showing 250 lines per page. Search scans the entire saved disassembly file; the original listing remains unchanged.",
+                            color = Muted,
+                            fontSize = 9.sp
+                        )
+                    } else {
+                        Text(
+                            openedCode,
+                            color = Color(0xFFD6E1EC),
+                            fontSize = 10.sp,
+                            lineHeight = 15.sp,
+                            fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace
+                        )
+                        Text("Preview limited to the first 32,000 characters. Full source is stored on disk.", color = Muted, fontSize = 9.sp)
+                    }
                 }
             }
         }
@@ -835,6 +941,42 @@ private fun ProjectDetails(
             }
         }
     }
+}
+
+private data class AssemblyPageResult(
+    val text: String,
+    val totalMatches: Int,
+    val hasNext: Boolean
+)
+
+private fun readAssemblyPage(
+    file: File,
+    page: Int,
+    query: String,
+    pageSize: Int = 250
+): AssemblyPageResult {
+    require(file.isFile) { "Assembly listing file not found." }
+    val safePage = page.coerceAtLeast(0)
+    val first = safePage * pageSize
+    val lastExclusive = first + pageSize
+    val visible = ArrayList<String>(pageSize)
+    var matches = 0
+    val needle = query.trim()
+    file.bufferedReader(Charsets.UTF_8).useLines { lines ->
+        lines.forEachIndexed { index, line ->
+            if (needle.isEmpty() || line.contains(needle, ignoreCase = true)) {
+                if (matches in first until lastExclusive) {
+                    visible.add("${index + 1}: $line")
+                }
+                matches++
+            }
+        }
+    }
+    return AssemblyPageResult(
+        text = visible.joinToString("\n"),
+        totalMatches = matches,
+        hasNext = matches > lastExclusive
+    )
 }
 
 private fun listAnalysisReports(outputRoot: File): List<File> {

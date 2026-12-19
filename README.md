@@ -2,7 +2,7 @@
 
 DecompileKIX is an Android reverse-engineering workspace. Each imported file gets an isolated project, the original is preserved in `input/`, and analysis engines write output under `output/`.
 
-## Current features (0.4.0)
+## Current features (0.4.1)
 
 - Modern dark Jetpack Compose interface and Android document-picker import.
 - Isolated project folder and persistent metadata for each imported file.
@@ -11,15 +11,15 @@ DecompileKIX is an Android reverse-engineering workspace. Each imported file get
 - ISO 9660 inspection and extraction, including SYSTEM.CNF / BOOT2 and IRX inventory.
 - ELF32 / ELF64 metadata, segments, sections, symbols and CRC analysis.
 - **Capstone native MIPS disassembler** for PlayStation 2 / Emotion Engine ELF executable regions.
-- Compact MIPS decoder libraries are built for `armeabi-v7a`, `arm64-v8a`, `x86` and `x86_64` (these are app CPU ABIs, not the ELF target architecture).
+- Compact Capstone MIPS libraries are built for `armeabi-v7a` and `arm64-v8a` (these are app CPU ABIs, not the ELF target architecture).
 
 Workspace: `/storage/emulated/0/decompileKIX/FILES/`.
 
 ## Capstone Assembly disassembler
 
-The project builds the official Capstone engine from the pinned upstream tag **6.0.0-Alpha11** using Android NDK and CMake. The native build enables only Capstone's MIPS backend to keep the downloaded APK smaller. A small JNI bridge exposes the C API to Kotlin. Capstone is built as a static library and linked into the app's `libkixcapstone.so`; no network access is required at runtime.
+The project builds the official Capstone engine from the pinned upstream tag **6.0.0-Alpha11** using Android NDK and CMake. The native build enables only Capstone's MIPS backend and Capstone diet mode to keep the downloaded APK compact. A small JNI bridge exposes the C API to Kotlin. Capstone is built as a static library and linked into the app's `libkixcapstone.so`; no network access is required at runtime.
 
-For a MIPS ELF / SO / IRX / PRX project, select **Disassemble to Assembly**. The Capstone button appears only for ELF files whose `e_machine` is MIPS (EM_MIPS). Non-MIPS ELF files still receive their normal metadata report. The engine:
+For a MIPS ELF / SO / IRX / PRX project, select **Disassemble to Assembly**. The in-app Assembly viewer supports full-file text search and paginated reading (250 rows per page), so large listings are not truncated to the small report preview. The Capstone button appears only for ELF files whose `e_machine` is MIPS (EM_MIPS). Non-MIPS ELF files still receive their normal metadata report. The engine:
 
 - Reads ELF program headers and selects executable `PT_LOAD` segments (`PF_X`).
 - Falls back to executable `SHF_EXECINSTR` sections if executable load segments are unavailable.
@@ -70,7 +70,7 @@ The ELF parser supports ELF32 / ELF64 and both byte orders. It parses load segme
 - Capstone 6.0.0-Alpha11 (pinned upstream tag; MIPS backend enabled)
 - Jetpack Compose + JNI
 
-GitHub Actions installs the required NDK/CMake versions, builds all four ABIs, assembles the debug APK and uploads `DecompileKIX-debug`.
+GitHub Actions installs the required NDK/CMake versions, builds ARM32 and ARM64 ABIs, assembles the debug APK and uploads `DecompileKIX-debug`.
 
 ## Storage permission
 
