@@ -17,7 +17,7 @@ Workspace: `/storage/emulated/0/decompileKIX/FILES/`.
 
 ## Capstone Assembly disassembler
 
-The project builds the official Capstone engine from the pinned upstream tag **6.0.0-Alpha11** using Android NDK and CMake. The native build enables only Capstone's MIPS backend and Capstone diet mode to keep the downloaded APK compact. A small JNI bridge exposes the C API to Kotlin. Capstone is built as a static library and linked into the app's `libkixcapstone.so`; no network access is required at runtime.
+The project builds the official Capstone engine from the pinned upstream tag **6.0.0-Alpha11** using Android NDK and CMake. The native build enables only Capstone's MIPS backend  to keep the downloaded APK compact. A small JNI bridge exposes the C API to Kotlin. Capstone is built as a static library and linked into the app's `libkixcapstone.so`; no network access is required at runtime.
 
 For a MIPS ELF / SO / IRX / PRX project, select **Disassemble to Assembly**. The in-app Assembly viewer supports full-file text search and paginated reading (250 rows per page), so large listings are not truncated to the small report preview. The Capstone button appears only for ELF files whose `e_machine` is MIPS (EM_MIPS). Non-MIPS ELF files still receive their normal metadata report. The engine:
 
