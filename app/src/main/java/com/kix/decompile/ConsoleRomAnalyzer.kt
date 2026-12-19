@@ -34,6 +34,8 @@ internal object ConsoleRomAnalyzer {
     private val ops = rows.flatMap { r -> r.split(' ').map {
         val p = it.split(':'); Op(p[0], p[1])
     } }
+    internal fun modeForOpcode(opcode: Int): String = ops.getOrNull(opcode and 0xFF)?.mode ?: "imp"
+
     private val unofficial = setOf("KIL","SLO","RLA","SRE","RRA","SAX","ANC","ALR","ARR","XAA","AHX","TAS","SHY","SHX","LAX","LAS","DCP","AXS","ISC")
 
     fun supports(file: File): Boolean {
@@ -84,6 +86,8 @@ internal object ConsoleRomAnalyzer {
             appendLine("; Raw unknown instructions are preserved by Capstone.")
             appendLine(); append(decoded)
         })
+        val pseudoC = File(out, "psx-pseudocode.c")
+        val pseudoRows = MipsPseudoCDecompiler.generate(asm, pseudoC, 32)
         File(out, "psx-analysis.txt").writeText(buildString {
             appendLine("DecompileKIX · PLAYSTATION 1 PS-X EXE")
             appendLine("File: ${input.name}")
@@ -96,9 +100,10 @@ internal object ConsoleRomAnalyzer {
             appendLine("Stack: 0x${hex(stackAddr)} / $stackSize")
             appendLine("Capstone: ${NativeCapstone.version()}")
             appendLine("Assembly: ${asm.name}; raw text: ${raw.name}")
+            appendLine("Pseudo-C: ${pseudoC.name} ($pseudoRows translated instruction rows; heuristic)")
             appendLine("Note: this does not recover original C/C++ source or unpack every proprietary game archive.")
         })
-        return "PS1 PS-X EXE analyzed: $size text bytes processed. Assembly saved to output/console-rom/psx-disassembly.asm."
+        return "PS1 PS-X EXE analyzed: $size text bytes processed; $pseudoRows pseudo-C rows generated."
     }
 
     private fun analyzeNes(input: File, raf: RandomAccessFile, out: File): String {
@@ -158,6 +163,7 @@ internal object ConsoleRomAnalyzer {
             }
             if (prgSize > count) w.appendLine("; LIMIT: listing covers first $count of $prgSize PRG bytes.")
         }
+        val pseudoCMessage = NesPseudoCDecompiler.generate(asm, out)
         val vectors = if (prgSize >= 6) {
             val b = ByteArray(6); raf.seek(prgOffset + prgSize - 6); raf.readFully(b)
             "NMI=0x${hex(u16(b,0).toLong(),4)}, RESET=0x${hex(u16(b,2).toLong(),4)}, IRQ=0x${hex(u16(b,4).toLong(),4)}"
@@ -177,10 +183,14 @@ internal object ConsoleRomAnalyzer {
             appendLine("Trailing undeclared bytes: $trailing")
             appendLine("Extracted: ${prg.name}, $chrName")
             appendLine("Assembly: ${asm.name}")
+            appendLine("Split Assembly: nes-asm-parts/")
+            appendLine("Pseudo-C: nes-pseudocode.c")
+            appendLine("Index: nes-assembly-index.txt")
+            appendLine("C output note: linear 6502 instruction lift; not original source.")
             if (prgSize > count) appendLine("WARNING: disassembly limited to $count bytes.")
             appendLine("Limitations: no mapper emulation, graphics/audio decoder or bank-state reconstruction. CPU bank addresses are approximate.")
         })
-        return "NES ROM analyzed: mapper $mapper, PRG $prgSize bytes, CHR $chrSize bytes. Extracted data and 6502 listing saved to output/console-rom/."
+        return "NES ROM analyzed: mapper $mapper, PRG $prgSize bytes, CHR $chrSize bytes. $pseudoCMessage"
     }
 
     private fun operand(mode: String, lo: Int, hi: Int, pc: Int): String {
