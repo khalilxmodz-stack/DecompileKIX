@@ -40,5 +40,10 @@ dependencies {
     implementation("androidx.compose.material:material-icons-extended")
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.7")
 
+    // Official JADX Android library integration (DEX/APK -> Java + resources).
+    implementation("io.github.skylot:jadx-core:1.5.6")
+    implementation("io.github.skylot:jadx-dex-input:1.5.6")
+    implementation("com.github.tony19:logback-android:3.0.0")
+
     debugImplementation("androidx.compose.ui:ui-tooling")
 }
