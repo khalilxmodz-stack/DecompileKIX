@@ -196,6 +196,11 @@ internal object ConsoleRomAnalyzer {
         } else "unavailable"
         val checkpointFile = File(out, "nes-analysis-checkpoint.bin")
         val cachedFlow = loadNesCheckpoint(checkpointFile, input, mapper, count)
+        if (cachedFlow != null && isNesAnalysisComplete(out)) {
+            onProgress?.invoke("Existing NES analysis restored; no re-decompilation needed", 1, 1)
+            return "Existing NES analysis restored: " + cachedFlow.functions.size +
+                " functions and " + cachedFlow.functions.sumOf { it.instructions.size } + " reachable instructions."
+        }
         var lastProgressMarker = 0
         val controlFlow = cachedFlow ?: NesControlFlowAnalyzer.analyze(
             rom, mapper, vectorBytes, prgSize > count
@@ -246,6 +251,22 @@ internal object ConsoleRomAnalyzer {
         writeProgressMarker(out, "Complete", controlFlow.functions.sumOf { it.instructions.size }, controlFlow.functions.sumOf { it.instructions.size })
         onProgress?.invoke("NES analysis complete", 4, 4)
         return "NES ROM analyzed: mapper " + mapper + ", PRG " + prgSize + " bytes, CHR " + chrSize + " bytes. " + controlFlowCMessage
+    }
+
+    private fun isNesAnalysisComplete(output: File): Boolean {
+        val progress = File(output, "nes-analysis-progress.txt")
+        if (!progress.isFile || !runCatching {
+                progress.readText(Charsets.UTF_8).lineSequence().any { it.trim() == "stage=Complete" }
+            }.getOrDefault(false)) return false
+        return listOf(
+            "nes-analysis.txt",
+            "nes-prg-disassembly.asm",
+            "nes-function-report.txt",
+            "nes-control-flow.json",
+            "nes-pseudocode.c",
+            "nes-pseudocode.h"
+        ).all { File(output, it).isFile && File(output, it).length() > 0L } &&
+            File(output, "nes-functions").isDirectory
     }
 
     private fun cleanupLegacyNesOutputs(output: File) {
