@@ -16,10 +16,10 @@ import java.util.Locale
 internal object NesControlFlowAnalyzer {
     private const val BANK_16K = 0x4000
     private const val BANK_8K = 0x2000
-    private const val MAX_FUNCTIONS = 6000
-    private const val MAX_TOTAL_INSTRUCTIONS = 500000
-    private const val MAX_STATES_PER_FUNCTION = 50000
-    private const val MAX_ABSTRACT_RAM_CELLS = 512
+    private const val MAX_FUNCTIONS = 1800
+    private const val MAX_TOTAL_INSTRUCTIONS = 120000
+    private const val MAX_STATES_PER_FUNCTION = 4096
+    private const val MAX_ABSTRACT_RAM_CELLS = 128
 
     data class Location(val bank: Int, val offset: Int, val address: Int) {
         val key: String get() = bank.toString() + ":" + offset.toString() + ":" + address.toString()
@@ -36,7 +36,7 @@ internal object NesControlFlowAnalyzer {
         val operand: String,
         val target: Int?,
         val fallthrough: Int?
-    ) {
+    ) : java.io.Serializable : java.io.Serializable {
         val key: String get() = bank.toString() + ":" + offset.toString() + ":" + address.toString()
     }
 
@@ -51,7 +51,7 @@ internal object NesControlFlowAnalyzer {
         val instructions: List<Instruction>,
         val blocks: List<BlockStart>,
         val endReasons: List<String>
-    )
+    ) : java.io.Serializable : java.io.Serializable : java.io.Serializable
 
     data class CallEdge(
         val callerId: String,
@@ -61,7 +61,7 @@ internal object NesControlFlowAnalyzer {
         val targetAddress: Int,
         val targetBank: Int,
         val mapping: String
-    )
+    ) : java.io.Serializable
 
     data class FlowEdge(
         val functionId: String,
@@ -70,7 +70,7 @@ internal object NesControlFlowAnalyzer {
         val toBank: Int?,
         val toAddress: Int?,
         val kind: String
-    )
+    ) : java.io.Serializable
 
     data class DataReference(
         val sourceBank: Int,
@@ -79,7 +79,7 @@ internal object NesControlFlowAnalyzer {
         val targetOffset: Int,
         val targetAddress: Int,
         val kind: String
-    )
+    ) : java.io.Serializable
 
     data class HardwareAccess(
         val bank: Int,
@@ -87,7 +87,7 @@ internal object NesControlFlowAnalyzer {
         val registerAddress: Int,
         val mnemonic: String,
         val access: String
-    )
+    ) : java.io.Serializable
 
     data class BankSwitchEvent(
         val bank: Int,
@@ -97,7 +97,7 @@ internal object NesControlFlowAnalyzer {
         val value: Int?,
         val mapper: Int,
         val description: String
-    )
+    ) : java.io.Serializable
 
     data class Result(
         val mapper: Int,
@@ -112,7 +112,7 @@ internal object NesControlFlowAnalyzer {
         val bankSwitches: List<BankSwitchEvent>,
         val warnings: List<String>,
         val truncated: Boolean
-    )
+    ) : java.io.Serializable
 
     private data class MapperState(
         val uxromBank: Int? = 0,
@@ -170,7 +170,8 @@ internal object NesControlFlowAnalyzer {
         prgBytes: ByteArray,
         mapper: Int,
         vectorBytes: ByteArray,
-        truncated: Boolean = false
+        truncated: Boolean = false,
+        onProgress: ((String, Int, Int) -> Unit)? = null
     ): Result {
         require(prgBytes.isNotEmpty()) { "NES PRG data is empty; control-flow analysis cannot start." }
 
@@ -180,6 +181,10 @@ internal object NesControlFlowAnalyzer {
         val entries = mutableListOf<EntryPoint>()
         val works = LinkedHashMap<String, Work>()
         val tasks = ArrayDeque<FunctionTask>()
+        val queuedTasks = HashSet<FunctionTask>()
+        fun enqueueTask(task: FunctionTask) {
+            if (queuedTasks.add(task)) tasks.addLast(task)
+        }
         val callEdges = LinkedHashSet<CallEdge>()
         val flowEdges = LinkedHashSet<FlowEdge>()
         val dataReferences = LinkedHashSet<DataReference>()
@@ -281,11 +286,19 @@ internal object NesControlFlowAnalyzer {
             "B" + location.bank.toString().padStart(2, '0') + "_" +
                 Integer.toHexString(location.address).uppercase(Locale.ROOT).padStart(4, '0')
 
-        fun addTask(location: Location, mapperState: MapperState, facts: CpuFacts, reason: String): String {
+        fun addTask(location: Location, mapperState: MapperState, facts: CpuFacts, reason: String): String? {
             val id = functionId(location)
-            val work = works.getOrPut(id) { Work(id, location.bank, location.address) }
+            var work = works[id]
+            if (work == null) {
+                if (works.size >= MAX_FUNCTIONS) {
+                    warnings.add("Function safety limit ($MAX_FUNCTIONS) reached; additional function roots were left unresolved.")
+                    return null
+                }
+                work = Work(id, location.bank, location.address)
+                works[id] = work
+            }
             if (reason !in work.roots) work.roots.add(reason)
-            tasks.addLast(FunctionTask(id, ExecutionState(location, mapperState, facts)))
+            enqueueTask(FunctionTask(id, ExecutionState(location, mapperState, facts)))
             return id
         }
 
@@ -301,7 +314,7 @@ internal object NesControlFlowAnalyzer {
             }
             flowEdges.add(FlowEdge(site.callerId, site.fromBank, site.fromAddress,
                 destination.bank, destination.address, "CALL_RETURN"))
-            tasks.addLast(FunctionTask(
+            enqueueTask(FunctionTask(
                 site.callerId,
                 ExecutionState(destination, effect.mapper, effect.cpu)
             ))
@@ -537,7 +550,7 @@ internal object NesControlFlowAnalyzer {
             val work = works[functionId]
             if (block) work?.blocks?.set(destination.key, BlockStart(destination.bank, destination.address))
             pushFlow(functionId, from, destination, kind)
-            tasks.addLast(FunctionTask(functionId, ExecutionState(destination, mapperState, facts)))
+            enqueueTask(FunctionTask(functionId, ExecutionState(destination, mapperState, facts)))
             return true
         }
 
@@ -562,8 +575,17 @@ internal object NesControlFlowAnalyzer {
             warnings.add("Interrupt vectors were not traversed because the PRG image was truncated or the six-byte vector table was unavailable.")
         }
 
+        var processedStates = 0
         while (tasks.isNotEmpty() && !globalLimitReached) {
             val task = tasks.removeFirst()
+            queuedTasks.remove(task)
+            processedStates++
+            if ((processedStates and 255) == 0) {
+                if (Thread.currentThread().isInterrupted) {
+                    throw InterruptedException("NES analysis cancelled; completed output files and the last checkpoint were preserved.")
+                }
+                onProgress?.invoke("Tracing NES vectors and control flow", totalInstructions, MAX_TOTAL_INSTRUCTIONS)
+            }
             val work = works[task.functionId] ?: continue
             if (!work.visited.add(task.state)) continue
             if (work.visited.size > MAX_STATES_PER_FUNCTION) {
@@ -673,7 +695,7 @@ internal object NesControlFlowAnalyzer {
                             work.blocks[computedLocation.key] = BlockStart(computedLocation.bank, computedLocation.address)
                             flowEdges.add(FlowEdge(task.functionId, location.bank, location.address,
                                 computedLocation.bank, computedLocation.address, "RTS_COMPUTED_JUMP"))
-                            tasks.addLast(FunctionTask(task.functionId,
+                            enqueueTask(FunctionTask(task.functionId,
                                 ExecutionState(computedLocation, nextMapper,
                                     nextCpu.copy(pushedBytes = pushed.dropLast(2)))))
                             work.endReasons.add("RTS computed jump recovered from two known stack bytes (common RTS trampoline pattern).")
@@ -730,19 +752,23 @@ internal object NesControlFlowAnalyzer {
                         val calleeCpu = nextCpu.copy(pushedBytes = returnStack)
                         val calleeId = addTask(destination, nextMapper, calleeCpu, "JSR from " + task.functionId +
                             " at 0x" + hex(location.address, 4))
-                        val mapping = when (mapper) {
-                            2 -> if (destinationAddress!! < 0xC000) "UxROM active bank " + (nextMapper.uxromBank ?: "unknown") else "UxROM fixed upper bank"
-                            1 -> "MMC1 mode " + ((nextMapper.mmc1Control ushr 2) and 3) + ", PRG register " + nextMapper.mmc1PrgBank
-                            4 -> "MMC3 PRG mode " + nextMapper.mmc3PrgMode + ", R6/R7 tracked"
-                            7 -> "AxROM bank " + (nextMapper.axromBank ?: "unknown")
-                            else -> "static PRG mapping"
+                        if (calleeId == null) {
+                            work.endReasons.add("Function limit reached; JSR target 0x" + hex(destinationAddress!!, 4) + " was not expanded.")
+                        } else {
+                            val mapping = when (mapper) {
+                                2 -> if (destinationAddress!! < 0xC000) "UxROM active bank " + (nextMapper.uxromBank ?: "unknown") else "UxROM fixed upper bank"
+                                1 -> "MMC1 mode " + ((nextMapper.mmc1Control ushr 2) and 3) + ", PRG register " + nextMapper.mmc1PrgBank
+                                4 -> "MMC3 PRG mode " + nextMapper.mmc3PrgMode + ", R6/R7 tracked"
+                                7 -> "AxROM bank " + (nextMapper.axromBank ?: "unknown")
+                                else -> "static PRG mapping"
+                            }
+                            callEdges.add(CallEdge(task.functionId, location.bank, location.address,
+                                calleeId, destinationAddress!!, destination.bank, mapping))
+                            val site = CallSite(task.functionId, location.bank, location.address, calleeId, fallthrough)
+                            val sites = callSites.getOrPut(calleeId) { mutableListOf() }
+                            if (site !in sites) sites.add(site)
+                            returnEffects[calleeId]?.forEach { effect -> propagateReturn(site, effect) }
                         }
-                        callEdges.add(CallEdge(task.functionId, location.bank, location.address,
-                            calleeId, destinationAddress!!, destination.bank, mapping))
-                        val site = CallSite(task.functionId, location.bank, location.address, calleeId, fallthrough)
-                        val sites = callSites.getOrPut(calleeId) { mutableListOf() }
-                        if (site !in sites) sites.add(site)
-                        returnEffects[calleeId]?.forEach { effect -> propagateReturn(site, effect) }
                     }
                 }
                 mnemonic in branchMnemonics -> {
