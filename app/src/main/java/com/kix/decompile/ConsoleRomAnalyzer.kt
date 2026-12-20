@@ -150,9 +150,17 @@ internal object ConsoleRomAnalyzer {
             "NES PRG-ROM size from header exceeds file bounds."
         }
         require(chrSize <= raf.length() - prgOffset - prgSize) { "NES CHR-ROM size from header exceeds file bounds." }
-        val trainer = if (trainerFlag) File(out, "trainer.bin").also { copyRange(raf, HEADER.toLong(), trainerSize, it) } else null
-        val prg = File(out, "prg-rom.bin"); copyRange(raf, prgOffset, prgSize, prg)
-        val chr = if (chrSize > 0) File(out, "chr-rom.bin").also { copyRange(raf, prgOffset + prgSize, chrSize, it) } else null
+        val trainer = if (trainerFlag) File(out, "trainer.bin").also {
+            if (!it.isFile || it.length() != trainerSize) copyRange(raf, HEADER.toLong(), trainerSize, it)
+        } else null
+        val prg = File(out, "prg-rom.bin")
+        if (!prg.isFile || prg.length() != prgSize) {
+            onProgress?.invoke("Extracting PRG-ROM", 1, 5)
+            copyRange(raf, prgOffset, prgSize, prg)
+        }
+        val chr = if (chrSize > 0) File(out, "chr-rom.bin").also {
+            if (!it.isFile || it.length() != chrSize) copyRange(raf, prgOffset + prgSize, chrSize, it)
+        } else null
 
         val count = minOf(prgSize, MAX_ASM.toLong()).toInt()
         val rom = ByteArray(count); raf.seek(prgOffset); raf.readFully(rom)
