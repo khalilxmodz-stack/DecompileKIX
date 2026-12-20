@@ -2,7 +2,7 @@
 
 DecompileKIX is an Android reverse-engineering workspace. Each imported file gets an isolated project, the original is preserved in `input/`, and analysis engines write output under `output/`.
 
-## Current features (0.9.2)
+## Current features (0.9.3)
 
 - Modern dark Jetpack Compose interface and Android document-picker import.
 - Isolated project folder and persistent metadata for each imported file.
@@ -10,11 +10,11 @@ DecompileKIX is an Android reverse-engineering workspace. Each imported file get
 - On-device JADX decompilation for APK, DEX, AAB, APKS, XAPK, JAR and ZIP.
 - ISO 9660 inspection and extraction, including SYSTEM.CNF / BOOT2 and IRX inventory.
 - ELF32 / ELF64 metadata, segments, sections, symbols and CRC analysis.
-- **PS2 VU Micro Mode**: VIF MPG candidate extraction, paired Upper/Lower VU disassembly and retained raw microprogram binaries.
+- **PS2 VU Micro Mode**: VIF MPG candidate extraction, paired Upper/Lower VU disassembly and retained raw microprogram binaries. It is skipped automatically for discs containing a PS-X EXE; the VU action is hidden for detected PS1 projects.
 - **NES iNES / NES 2.0**: mapper-aware PRG control-flow analysis (NROM, CNROM, UxROM, MMC1, MMC3, AxROM), indirect-JMP and RTS-trampoline recovery when state is known, code/data/text/pointer-table candidate maps, PPU/APU/RAM symbols, function-oriented C/ASM, and raw Assembly preservation.
-- **PlayStation 1 PS-X EXE**: PC0/GP0/T_ADDR/T_SIZE header analysis, PC0-led R3000A/MIPS-I traversal, fixed four-byte decoding, branch delay slots, named GTE commands, function/call-graph reports and function-oriented pseudo-C.
-- **PsyQ naming**: optional wildcard-aware signature matching from JSON packs placed in `input/psyq-signatures/`; no third-party signature corpus is bundled.
-- **PS1 disc boot flow**: ISO/BIN/CUE with 2048-byte or raw 2352-byte sectors, SYSTEM.CNF `BOOT` resolution, automatic boot executable priority and separate labels for additional executable/overlay candidates.
+- **PlayStation 1 PS-X EXE**: PC0/GP0/T_ADDR/T_SIZE analysis, PC0-led R3000A/MIPS-I control flow, branch-delay-slot-aware traversal, corrected COP0/COP load-store decoding, named GTE commands, stronger function discovery and function/call-graph reports. Assembly has local branch labels and the C lift preserves key R3000 branch/link/delay-slot ordering.
+- **PsyQ naming**: optional wildcard-aware signatures read from the project input/psyq-signatures folder. Top-level routine names and optional labels are matched; no third-party signature corpus is bundled.
+- **PS1 disc boot flow**: ISO/BIN/CUE with 2048-byte or raw 2352-byte sectors, SYSTEM.CNF BOOT resolution, automatic boot executable priority, PS1/PS2 scanner separation and separate labels for additional executable/overlay candidates.
 - Compact Capstone MIPS libraries are built for `armeabi-v7a` and `arm64-v8a` (these are app CPU ABIs, not the ELF target architecture).
 
 Workspace: `/storage/emulated/0/decompileKIX/FILES/`.
@@ -46,21 +46,25 @@ The C output is reorganized around detected functions and basic blocks. nes-pseu
 
 ## PlayStation 1 / R3000A analyzer
 
-A `PS-X EXE` uses its 0x800-byte header directly: PC0 (initial PC), GP0 (initial GP), T_ADDR (load address), T_SIZE (payload size), BSS and stack fields are reported in `psx-header.txt`. Control-flow traversal begins at PC0 rather than treating every aligned word as confirmed code.
+A PS-X EXE uses its 0x800-byte header directly: PC0 (initial PC), GP0 (initial GP), T_ADDR (load address), T_SIZE (payload size), BSS and stack fields are reported in psx-header.txt. Control-flow traversal begins at PC0 rather than treating every aligned word as confirmed code.
 
-The PS1 decoder uses fixed four-byte MIPS-I instructions and identifies common integer, branch, load/store, COP0 and COP2 instructions. GTE geometry commands are named (including RTPS, RTPT, NCLIP, MVMVA, AVSZ3/4, GPF and GPL). For conditional branches, J/JAL and JR/JALR, the R3000 delay-slot instruction is retained and executed before the control transfer. Direct JAL targets become functions; `jr $ra` ends a function; likely unreferenced functions are proposed from stack-frame prologues such as `addiu sp,sp,-N` followed by `sw ra,...(sp)`.
+The PS1 decoder uses fixed four-byte little-endian MIPS-I/R3000A words. It decodes the common integer, branch, load/store, COP0 and COP2/GTE families; COP0 TLB operations are named, and GTE commands include RTPS, RTPT, NCLIP, MVMVA, AVSZ3/4, GPF and GPL. The R3000 delay slot is retained in the control-flow graph and C output. The C lift evaluates conditional branch predicates and samples indirect jump/call targets before executing the delay-slot instruction, and writes JAL/JALR link registers before the slot.
 
-Outputs include `psx-disassembly.asm` (reachable words and aligned unknown words distinguished), `psx-reachable-assembly.asm`, `psx-functions/`, `psx-pseudocode.c`, `psx-call-graph.txt`, `psx-function-report.txt`, `psx-control-flow.json`, `psx-psyq-symbols.txt` and `psx-overlay-events.txt`. Pseudo-C is an instruction-level lift, not original game source or a complete PS1 CPU/GTE emulator.
+Function roots come from PS-X EXE PC0, direct JAL targets and matched PsyQ signatures. A bounded prologue scan proposes additional unreferenced functions only when it sees a valid negative stack allocation and an RA save inside the frame; these remain explicitly identified as heuristic candidates. Full and function Assembly listings include local labels at recovered branch targets. The filename cross-reference pass recognizes immediate-built string pointers and some GP-relative pointer-table loads to find executable, overlay and data-file references. These references plus direct calls produce overlay/load candidates, not proof of runtime file reads.
+
+Outputs include psx-disassembly.asm (reachable words, delay slots and unverified aligned words are distinguished), psx-reachable-assembly.asm, psx-functions/, psx-pseudocode.c, psx-pseudocode.h, psx-call-graph.txt, psx-function-report.txt, psx-control-flow.json, psx-psyq-symbols.txt and psx-overlay-events.txt. The C output is a structured instruction-level lift with explicit CPU-register helpers, not recovered original C source. Variable names, structures, types, comments, high-level loops and complete game logic cannot in general be recovered from raw machine code alone. The generated C also references helper functions for memory, COP0, GTE, exceptions and external calls; it is not a standalone emulator.
 
 ### PsyQ signature packs
 
-The matcher accepts JSON files in `<project>/input/psyq-signatures/`. Supported records use `name`, a `sig` byte-pattern string (with `??` wildcard bytes), and `labels` containing `name` and `offset`. Place only a signature pack you are authorized to use in that folder. No PsyQ signature database is bundled with the application because the referenced community corpus does not declare an explicit license in its repository metadata. Without a pack, code still decompiles but library routines remain generically named.
+The matcher accepts JSON files in the project input/psyq-signatures folder. Each record has a top-level routine name, a sig or signature byte-pattern string with ?? wildcard bytes, and optional labels entries containing name and offset. Top-level routine names are applied to the matched function start even when labels is omitted. The app resolves this folder from both directly imported PS-X EXE files and EXE files extracted from an ISO. Place only a signature pack you are authorized to use there. No PsyQ signature database is bundled because the referenced community corpus has no explicit license in its repository metadata. Without a pack, routines still receive address-based names such as sub_80012345.
 
 ### ISO/BIN/CUE and PS1 BOOT
 
-The ISO reader supports plain 2048-byte sectors and raw 2352-byte sectors (Mode 1 user data at offset 16; Mode 2 Form 1 at offset 24). For raw images, directory and file extents are read as logical 2048-byte data blocks while skipping each sector's raw header/subheader; this is essential when files span multiple sectors. CUE sheets resolve their data `FILE`, `TRACK` mode and `INDEX 01` start offset.
+The ISO reader supports plain 2048-byte sectors and raw 2352-byte sectors (Mode 1 user data at offset 16; Mode 2 Form 1 at offset 24). For raw images, directory and file extents are read as logical 2048-byte data blocks while skipping each sector's raw header/subheader; this is essential when files span multiple sectors. CUE sheets resolve their data FILE, TRACK mode and INDEX 01 start offset.
 
-When `SYSTEM.CNF` contains `BOOT = cdrom:\\...`, the extracted executable is prioritized as the main program and receives the MAIN/GREEN source label. Other PS-X EXE files found on the disc are analyzed separately as additional executable / overlay candidates and receive the OVERLAY/ORANGE label. Headerless overlay data is listed as a candidate; its runtime load address is not guessed when static evidence is insufficient. Calls to signature-identified CD/EXEC loader routines and embedded disc filenames are reported as static load-event candidates, not confirmed runtime events.
+When SYSTEM.CNF contains the BOOT executable path, the extracted executable is prioritized as the main program and receives the MAIN/GREEN source label. Other PS-X EXE files found on the disc are analyzed separately as additional executable / overlay candidates and receive the OVERLAY/ORANGE label. A disc with an extracted PS-X EXE is marked as PS1 and the PS2 VU scanner is not launched; the PS2 VU action is hidden for that project. Discs with no PS-X EXE remain eligible for the PS2 VU workflow.
+
+The overlay report includes signature-identified loader calls where available, embedded file names, constant-propagated pointers and some GP-relative pointer-table references. A filename-plus-call match is only a heuristic. Headerless overlay data remains a candidate until its actual load address can be proven from code or metadata.
 
 PS2 MIPS ELF disassembly also produces `disassembly-pseudocode.c`. These outputs remain instruction-level lifts, not recovery of original C/C++ source or proprietary game structures.
 
