@@ -196,7 +196,7 @@ internal object NesControlFlowAnalyzer {
         when (mapper) {
             0 -> if (bankCount > 2) warnings.add("Mapper 0 normally maps one or two 16 KiB PRG banks; extra banks were found and handled conservatively.")
             1 -> warnings.add("MMC1 mapper detected: PRG mode and serial bank-register writes are tracked. CHR banking and PRG-RAM state are not emulated.")
-            2 -> warnings.add("UxROM / Mapper 2 detected: $8000-$BFFF follows the active bank register and $C000-$FFFF remains fixed. Initial switchable bank 0 is an explicit hardware-startup assumption until the first write.")
+            2 -> warnings.add("UxROM / Mapper 2 detected: 0x8000-0xBFFF follows the active bank register and 0xC000-0xFFFF remains fixed. Initial switchable bank 0 is an explicit hardware-startup assumption until the first write.")
             3 -> warnings.add("CNROM / Mapper 3 detected: PRG mapping is treated as NROM; writes affect CHR banks and are not mistaken for PRG bank switches.")
             4 -> warnings.add("MMC3 / Mapper 4 detected: R6/R7 and PRG mode writes are tracked at 8 KiB granularity. IRQ and CHR registers are outside this pass.")
             7 -> warnings.add("AxROM / Mapper 7 detected: 32 KiB PRG bank writes are tracked.")
