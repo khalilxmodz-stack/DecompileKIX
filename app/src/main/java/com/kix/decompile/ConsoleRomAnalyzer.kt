@@ -223,21 +223,66 @@ internal object ConsoleRomAnalyzer {
         return "NES ROM analyzed: mapper " + mapper + ", PRG " + prgSize + " bytes, CHR " + chrSize + " bytes. " + pseudoCMessage + " " + controlFlowCMessage
     }
 
+    private fun hardwareRegisterName(address: Int): String? = when (address) {
+        0x2000 -> "PPUCTRL"
+        0x2001 -> "PPUMASK"
+        0x2002 -> "PPUSTATUS"
+        0x2003 -> "OAMADDR"
+        0x2004 -> "OAMDATA"
+        0x2005 -> "PPUSCROLL"
+        0x2006 -> "PPUADDR"
+        0x2007 -> "PPUDATA"
+        0x4000 -> "APU_PULSE1_CTRL"
+        0x4001 -> "APU_PULSE1_SWEEP"
+        0x4002 -> "APU_PULSE1_TIMER_LO"
+        0x4003 -> "APU_PULSE1_TIMER_HI"
+        0x4004 -> "APU_PULSE2_CTRL"
+        0x4005 -> "APU_PULSE2_SWEEP"
+        0x4006 -> "APU_PULSE2_TIMER_LO"
+        0x4007 -> "APU_PULSE2_TIMER_HI"
+        0x4008 -> "APU_TRIANGLE_CTRL"
+        0x400A -> "APU_TRIANGLE_TIMER_LO"
+        0x400B -> "APU_TRIANGLE_TIMER_HI"
+        0x400C -> "APU_NOISE_CTRL"
+        0x400E -> "APU_NOISE_PERIOD"
+        0x400F -> "APU_NOISE_LENGTH"
+        0x4010 -> "DMC_CTRL"
+        0x4011 -> "DMC_DIRECT_LOAD"
+        0x4012 -> "DMC_SAMPLE_ADDRESS"
+        0x4013 -> "DMC_SAMPLE_LENGTH"
+        0x4014 -> "OAM_DMA"
+        0x4015 -> "APU_STATUS"
+        0x4016 -> "CONTROLLER_1"
+        0x4017 -> "APU_FRAME_COUNTER"
+        else -> null
+    }
+
+    private fun symbolicAddress(address: Int, width: Int): String {
+        val value = hex(address.toLong(), width)
+        val label = hardwareRegisterName(address)
+            ?: if (address in 0x0000..0x07FF) "RAM_" + hex(address.toLong(), 4) else return "\$" + value
+        return label + " (\$" + value + ")"
+    }
+
     private fun operand(mode: String, lo: Int, hi: Int, pc: Int): String {
         val address = lo or (hi shl 8)
         return when (mode) {
-            "imp" -> ""; "acc" -> "A"
+            "imp" -> ""
+            "acc" -> "A"
             "imm" -> "#\$" + hex(lo.toLong(), 2)
-            "zp" -> "\$" + hex(lo.toLong(), 2)
-            "zpx" -> "\$" + hex(lo.toLong(), 2) + ",X"
-            "zpy" -> "\$" + hex(lo.toLong(), 2) + ",Y"
-            "abs" -> "\$" + hex(address.toLong(), 4)
-            "abx" -> "\$" + hex(address.toLong(), 4) + ",X"
-            "aby" -> "\$" + hex(address.toLong(), 4) + ",Y"
-            "ind" -> "(\$" + hex(address.toLong(), 4) + ")"
-            "indx" -> "(\$" + hex(lo.toLong(), 2) + ",X)"
-            "indy" -> "(\$" + hex(lo.toLong(), 2) + "),Y"
-            "rel" -> { val d = if ((lo and 128) != 0) lo - 256 else lo; "\$" + hex(((pc + 2 + d) and 65535).toLong(), 4) }
+            "zp" -> symbolicAddress(lo, 2)
+            "zpx" -> symbolicAddress(lo, 2) + ",X"
+            "zpy" -> symbolicAddress(lo, 2) + ",Y"
+            "abs" -> symbolicAddress(address, 4)
+            "abx" -> symbolicAddress(address, 4) + ",X"
+            "aby" -> symbolicAddress(address, 4) + ",Y"
+            "ind" -> "(" + symbolicAddress(address, 4) + ")"
+            "indx" -> "(" + symbolicAddress(lo, 2) + ",X)"
+            "indy" -> "(" + symbolicAddress(lo, 2) + "),Y"
+            "rel" -> {
+                val displacement = if ((lo and 0x80) != 0) lo - 256 else lo
+                "\$" + hex(((pc + 2 + displacement) and 65535).toLong(), 4)
+            }
             else -> ""
         }
     }
