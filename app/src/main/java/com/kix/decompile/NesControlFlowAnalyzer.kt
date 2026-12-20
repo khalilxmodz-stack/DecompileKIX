@@ -655,7 +655,6 @@ internal object NesControlFlowAnalyzer {
             data class Guess(
                 val label: String,
                 val register: String,
-                val caseStride: Int,
                 val entries: List<Pair<Int, Pair<Location, Int>>>,
                 val score: Int
             )

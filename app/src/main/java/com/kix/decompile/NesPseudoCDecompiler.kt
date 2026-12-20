@@ -569,8 +569,6 @@ internal object NesPseudoCDecompiler {
         }
 
 
-        val output = StringBuilder()
-
         fun emitLoadPollingLoop(loop: NaturalLoop): Boolean {
             if (loop.endIndex != loop.startIndex + 1) return false
             val load = instructions[loop.startIndex]
@@ -606,6 +604,7 @@ internal object NesPseudoCDecompiler {
             return true
         }
 
+        val output = StringBuilder()
         output.appendLine("/* " + functionName(function, result) + " · " + function.id +
             " · loop-structured control-flow reconstruction */")
         output.appendLine("void " + symbol + "(nes_cpu_t *cpu) {")

@@ -124,9 +124,9 @@ internal object NesRamSymbolDatabase {
                 "_CANDIDATE_" + address.toString(16).uppercase(Locale.ROOT).padStart(4, '0')
             address to Symbol(
                 name,
-                "Automatic access-pattern candidate: $role; reads=${item.reads}, writes=${item.writes}, " +
-                    "inc/dec=${item.increments}, comparisons=${item.comparisons}, masks=${item.masks}, " +
-                    "indexed=${item.indexed}, pointer-use=${item.pointerUse}. Verify against the ROM/runtime.",
+                "Automatic access-pattern candidate: $role; reads=\${item.reads}, writes=\${item.writes}, " +
+                    "inc/dec=\${item.increments}, comparisons=\${item.comparisons}, masks=\${item.masks}, " +
+                    "indexed=\${item.indexed}, pointer-use=\${item.pointerUse}. Verify against the ROM/runtime.",
                 confidence
             )
         }.toMap()
