@@ -769,7 +769,7 @@ internal object NesControlFlowAnalyzer {
         )
     }
 
-    fun writeReports(result: Result, outputDirectory: File) {
+    fun writeReports(result: Result, outputDirectory: File, prgBytes: ByteArray) {
         if (!outputDirectory.exists() && !outputDirectory.mkdirs()) {
             error("Could not create NES analysis report folder.")
         }
@@ -861,13 +861,17 @@ internal object NesControlFlowAnalyzer {
 
         File(outputDirectory, "nes-data-map.txt").bufferedWriter(Charsets.UTF_8).use { out ->
             val codeBytes = LinkedHashSet<String>()
+            val codeAddressesByBank = LinkedHashMap<Int, MutableSet<Int>>()
             result.functions.forEach { function ->
+                val addresses = codeAddressesByBank.getOrPut(function.bank) { LinkedHashSet() }
                 function.instructions.forEach { instruction ->
+                    addresses.add(instruction.address)
                     instruction.bytes.indices.forEach { index ->
-                        codeBytes.add(instruction.bank.toString() + ":" + (instruction.offset + index))
+                        codeBytes.add(function.bank.toString() + ":" + (instruction.offset + index))
                     }
                 }
             }
+
             val dataBytes = LinkedHashMap<String, DataReference>()
             result.dataReferences.forEach { reference ->
                 val length = if (reference.kind.contains("INDEXED")) 0x100 else 2
@@ -877,18 +881,101 @@ internal object NesControlFlowAnalyzer {
                 }
             }
 
+            val asciiCandidates = mutableListOf<String>()
+            var bank = 0
+            while (bank < result.bankCount) {
+                val bankStart = bank * BANK_16K
+                val bankEnd = minOf(prgBytes.size, bankStart + BANK_16K)
+                var offset = 0
+                while (offset < bankEnd - bankStart) {
+                    val value = prgBytes[bankStart + offset].toInt() and 0xFF
+                    if (value in 0x20..0x7E) {
+                        val start = offset
+                        val bytes = StringBuilder()
+                        while (offset < bankEnd - bankStart) {
+                            val next = prgBytes[bankStart + offset].toInt() and 0xFF
+                            if (next !in 0x20..0x7E) break
+                            if ((bank.toString() + ":" + offset) in codeBytes) break
+                            bytes.append(next.toChar())
+                            offset++
+                        }
+                        if (bytes.length >= 4) {
+                            val cpuBase = if (result.bankCount == 1 || bank == result.bankCount - 1) 0xC000 else 0x8000
+                            asciiCandidates.add(
+                                "bank" + bank + "+0x" + hex(start, 4) +
+                                    " CPU~0x" + hex(cpuBase + start, 4) + " \"" +
+                                    bytes.toString().replace("\\", "\\\\").replace("\"", "\\\"") + "\""
+                            )
+                        } else if (offset == start) {
+                            offset++
+                        }
+                    } else {
+                        offset++
+                    }
+                }
+                bank++
+            }
+
+            val pointerTableCandidates = mutableListOf<String>()
+            result.dataReferences.filter { it.kind.contains("INDEXED") }
+                .distinctBy { it.targetBank.toString() + ":" + it.targetOffset }
+                .forEach { reference ->
+                    val start = reference.targetOffset.coerceAtLeast(0)
+                    val end = minOf(
+                        prgBytes.size - reference.targetBank * BANK_16K,
+                        start + 0x80,
+                        BANK_16K
+                    )
+                    if (end - start < 6) return@forEach
+                    val words = mutableListOf<String>()
+                    var valid = 0
+                    var local = start
+                    while (local + 1 < end) {
+                        val absolute = reference.targetBank * BANK_16K + local
+                        val word = (prgBytes[absolute].toInt() and 0xFF) or
+                            ((prgBytes[absolute + 1].toInt() and 0xFF) shl 8)
+                        if (word in 0x8000..0xFFFF) {
+                            val knownTarget = codeAddressesByBank[reference.targetBank]?.contains(word) == true
+                            if (knownTarget) valid++
+                            words.add("0x" + hex(word, 4) + if (knownTarget) "*" else "")
+                        } else {
+                            words.add("----")
+                        }
+                        local += 2
+                    }
+                    if (valid >= 2) {
+                        pointerTableCandidates.add(
+                            "bank" + reference.targetBank + "+0x" + hex(start, 4) +
+                                " referenced at bank" + reference.sourceBank + " 0x" +
+                                hex(reference.sourceAddress, 4) + ": " + words.take(24).joinToString(", ")
+                        )
+                    }
+                }
+
             out.appendLine("DecompileKIX · NES CODE / DATA CLASSIFICATION")
             out.appendLine("Reachable instruction bytes: " + codeBytes.size)
             out.appendLine("Referenced, non-code candidate bytes: " + dataBytes.size)
+            out.appendLine("ASCII text candidates: " + asciiCandidates.size)
+            out.appendLine("Possible indexed pointer tables: " + pointerTableCandidates.size)
             out.appendLine("Unreached bytes are UNKNOWN, not automatically called data.")
             out.appendLine()
             out.appendLine("ROM DATA REFERENCES")
-            result.dataReferences.distinctBy { it.sourceBank.toString() + ":" + it.sourceAddress + ":" + it.targetBank + ":" + it.targetOffset }
-                .forEach { ref ->
-                    out.appendLine("bank" + ref.sourceBank + " 0x" + hex(ref.sourceAddress, 4) +
+            result.dataReferences.distinctBy {
+                it.sourceBank.toString() + ":" + it.sourceAddress + ":" + it.targetBank + ":" + it.targetOffset
+            }.forEach { ref ->
+                out.appendLine(
+                    "bank" + ref.sourceBank + " 0x" + hex(ref.sourceAddress, 4) +
                         " -> bank" + ref.targetBank + "+0x" + hex(ref.targetOffset, 4) +
-                        " (CPU 0x" + hex(ref.targetAddress, 4) + "): " + ref.kind)
-                }
+                        " (CPU 0x" + hex(ref.targetAddress, 4) + "): " + ref.kind
+                )
+            }
+            out.appendLine()
+            out.appendLine("POSSIBLE 16-BIT CODE POINTER TABLES")
+            if (pointerTableCandidates.isEmpty()) out.appendLine("No high-confidence candidate found from indexed ROM reads.")
+            pointerTableCandidates.take(500).forEach { out.appendLine(it) }
+            out.appendLine()
+            out.appendLine("ASCII / TEXT CANDIDATES (heuristic; may include coincidental printable bytes)")
+            asciiCandidates.take(500).forEach { out.appendLine(it) }
             out.appendLine()
             out.appendLine("REFERENCED DATA CANDIDATES")
             dataBytes.entries.take(12000).forEach { (key, ref) ->
@@ -898,6 +985,8 @@ internal object NesControlFlowAnalyzer {
             out.appendLine("CLASSIFICATION RULES")
             out.appendLine("REACHABLE_CODE: reached from reset/NMI/IRQ or a resolved call/jump/branch path.")
             out.appendLine("REFERENCED_DATA: a ROM address is read as data; indexed reads receive a 256-byte candidate window.")
+            out.appendLine("POSSIBLE_POINTER_TABLE: indexed-read bytes contain multiple little-endian values matching known code addresses; candidate only, not proof.")
+            out.appendLine("ASCII_TEXT_CANDIDATE: at least four printable bytes outside known reachable instruction bytes.")
             out.appendLine("UNREACHED_UNKNOWN: no proof of code or data. It may be a jump table, graphics-like bytes, code behind an indirect jump, or unused content.")
             out.appendLine("CHR-ROM and other extracted assets remain binary files; they are never fed into the 6502 instruction decoder.")
         }
