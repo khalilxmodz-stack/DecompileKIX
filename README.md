@@ -2,7 +2,7 @@
 
 DecompileKIX is an Android reverse-engineering workspace. Each imported file gets an isolated project, the original is preserved in `input/`, and analysis engines write output under `output/`.
 
-## Current features (0.9.0)
+## Current features (0.9.2)
 
 - Modern dark Jetpack Compose interface and Android document-picker import.
 - Isolated project folder and persistent metadata for each imported file.
@@ -12,8 +12,9 @@ DecompileKIX is an Android reverse-engineering workspace. Each imported file get
 - ELF32 / ELF64 metadata, segments, sections, symbols and CRC analysis.
 - **PS2 VU Micro Mode**: VIF MPG candidate extraction, paired Upper/Lower VU disassembly and retained raw microprogram binaries.
 - **NES iNES / NES 2.0**: mapper-aware PRG control-flow analysis (NROM, CNROM, UxROM, MMC1, MMC3, AxROM), indirect-JMP and RTS-trampoline recovery when state is known, code/data/text/pointer-table candidate maps, PPU/APU/RAM symbols, function-oriented C/ASM, and raw Assembly preservation.
-- **PS1 / PS2 MIPS pseudo-C**: readable instruction-level C-like lifting alongside the original Assembly listing.
-- **PlayStation 1 PS-X EXE**: executable header/load-map analysis and R3000A/MIPS32 Assembly listing.
+- **PlayStation 1 PS-X EXE**: PC0/GP0/T_ADDR/T_SIZE header analysis, PC0-led R3000A/MIPS-I traversal, fixed four-byte decoding, branch delay slots, named GTE commands, function/call-graph reports and function-oriented pseudo-C.
+- **PsyQ naming**: optional wildcard-aware signature matching from JSON packs placed in `input/psyq-signatures/`; no third-party signature corpus is bundled.
+- **PS1 disc boot flow**: ISO/BIN/CUE with 2048-byte or raw 2352-byte sectors, SYSTEM.CNF `BOOT` resolution, automatic boot executable priority and separate labels for additional executable/overlay candidates.
 - Compact Capstone MIPS libraries are built for `armeabi-v7a` and `arm64-v8a` (these are app CPU ABIs, not the ELF target architecture).
 
 Workspace: `/storage/emulated/0/decompileKIX/FILES/`.
@@ -43,9 +44,25 @@ Structured output includes nes-function-report.txt, nes-control-flow.txt, nes-ca
 
 The C output is reorganized around detected functions and basic blocks. nes-pseudocode.h holds one shared set of declarations and inline 6502 helpers; nes-pseudocode.c, nes-pseudocode-bank-XX.c, and nes-functions/ provide whole-program, per-bank and per-function views. Common arithmetic, bitwise, compare, shift, stack and flag operations are emitted as direct C expressions/helpers rather than string-dispatched ALU calls. Normal fall-through no longer emits a goto to the immediately following instruction. Unofficial or unsupported opcodes remain explicitly marked and retain their original Assembly bytes. The output is still an instruction-level C lift, not the original Contra source or a complete, standalone emulator.
 
-## PlayStation 1 and PS2 pseudo-C
+## PlayStation 1 / R3000A analyzer
 
-PlayStation 1 `PS-X EXE` files use the 0x800-byte executable header and produce both `psx-disassembly.asm` and `psx-pseudocode.c`. PS2 MIPS ELF disassembly also produces `disassembly-pseudocode.c`. These are instruction-level lifts, not recovery of original C/C++ source or proprietary game structures.
+A `PS-X EXE` uses its 0x800-byte header directly: PC0 (initial PC), GP0 (initial GP), T_ADDR (load address), T_SIZE (payload size), BSS and stack fields are reported in `psx-header.txt`. Control-flow traversal begins at PC0 rather than treating every aligned word as confirmed code.
+
+The PS1 decoder uses fixed four-byte MIPS-I instructions and identifies common integer, branch, load/store, COP0 and COP2 instructions. GTE geometry commands are named (including RTPS, RTPT, NCLIP, MVMVA, AVSZ3/4, GPF and GPL). For conditional branches, J/JAL and JR/JALR, the R3000 delay-slot instruction is retained and executed before the control transfer. Direct JAL targets become functions; `jr $ra` ends a function; likely unreferenced functions are proposed from stack-frame prologues such as `addiu sp,sp,-N` followed by `sw ra,...(sp)`.
+
+Outputs include `psx-disassembly.asm` (reachable words and aligned unknown words distinguished), `psx-reachable-assembly.asm`, `psx-functions/`, `psx-pseudocode.c`, `psx-call-graph.txt`, `psx-function-report.txt`, `psx-control-flow.json`, `psx-psyq-symbols.txt` and `psx-overlay-events.txt`. Pseudo-C is an instruction-level lift, not original game source or a complete PS1 CPU/GTE emulator.
+
+### PsyQ signature packs
+
+The matcher accepts JSON files in `<project>/input/psyq-signatures/`. Supported records use `name`, a `sig` byte-pattern string (with `??` wildcard bytes), and `labels` containing `name` and `offset`. Place only a signature pack you are authorized to use in that folder. No PsyQ signature database is bundled with the application because the referenced community corpus does not declare an explicit license in its repository metadata. Without a pack, code still decompiles but library routines remain generically named.
+
+### ISO/BIN/CUE and PS1 BOOT
+
+The ISO reader supports plain 2048-byte sectors and raw 2352-byte sectors (Mode 1 user data at offset 16; Mode 2 Form 1 at offset 24). For raw images, directory and file extents are read as logical 2048-byte data blocks while skipping each sector's raw header/subheader; this is essential when files span multiple sectors. CUE sheets resolve their data `FILE`, `TRACK` mode and `INDEX 01` start offset.
+
+When `SYSTEM.CNF` contains `BOOT = cdrom:\\...`, the extracted executable is prioritized as the main program and receives the MAIN/GREEN source label. Other PS-X EXE files found on the disc are analyzed separately as additional executable / overlay candidates and receive the OVERLAY/ORANGE label. Headerless overlay data is listed as a candidate; its runtime load address is not guessed when static evidence is insufficient. Calls to signature-identified CD/EXEC loader routines and embedded disc filenames are reported as static load-event candidates, not confirmed runtime events.
+
+PS2 MIPS ELF disassembly also produces `disassembly-pseudocode.c`. These outputs remain instruction-level lifts, not recovery of original C/C++ source or proprietary game structures.
 
 ## Compact sharing
 
@@ -99,7 +116,7 @@ JADX core and DEX input plugin 1.5.6 provide on-device decompilation of APK, DEX
 
 ## ISO 9660 engine
 
-The ISO engine supports plain 2048-byte sector images and raw 2352-byte Mode 1 / Mode 2 Form 1 images. It reads the Primary Volume Descriptor, directory tree, `SYSTEM.CNF`, `BOOT2` and IRX names. It extracts data in bounded chunks to `output/iso9660/files/`, skips existing files and rejects unsafe paths / invalid extents. The report is `output/iso9660/analysis.txt`.
+The ISO engine supports plain 2048-byte sector images, raw 2352-byte Mode 1 / Mode 2 Form 1 images, and CUE sheets that reference a data track. It reads the Primary Volume Descriptor, directory tree, `SYSTEM.CNF`, `BOOT` / `BOOT2` and IRX names. File extraction observes the 2352-byte sector stride and skips raw sector headers between logical data blocks. It extracts data in bounded chunks to `output/iso9660/files/`, skips existing files and rejects unsafe paths / invalid extents. The report is `output/iso9660/analysis.txt`; the resolved console boot path is in `boot-entry.txt`.
 
 ## ELF metadata engine
 
