@@ -878,34 +878,34 @@ internal object NesControlFlowAnalyzer {
         }
 
         File(outputDirectory, "nes-data-map.txt").bufferedWriter(Charsets.UTF_8).use { out ->
-            val codeBytes = LinkedHashSet<String>()
+            val codeBytes = HashSet<Int>()
             val codeAddressesByBank = LinkedHashMap<Int, MutableSet<Int>>()
             result.functions.forEach { function ->
                 val addresses = codeAddressesByBank.getOrPut(function.bank) { LinkedHashSet() }
                 function.instructions.forEach { instruction ->
                     addresses.add(instruction.address)
                     instruction.bytes.indices.forEach { index ->
-                        codeBytes.add(function.bank.toString() + ":" + (instruction.offset + index))
+                        codeBytes.add(function.bank * BANK_16K + instruction.offset + index)
                     }
                 }
             }
 
-            val dataBytes = LinkedHashMap<String, DataReference>()
+            val dataBytes = LinkedHashMap<Int, DataReference>()
             result.dataReferences.forEach { reference ->
                 val length = if (reference.kind.contains("INDEXED")) 0x100 else 2
                 for (i in 0 until length) {
-                    val key = reference.targetBank.toString() + ":" + (reference.targetOffset + i)
-                    if (key !in codeBytes) dataBytes.putIfAbsent(key, reference)
+                    val key = reference.targetBank * BANK_16K + reference.targetOffset + i
+                    if (key !in codeBytes && dataBytes.size < 100000) dataBytes.putIfAbsent(key, reference)
                 }
             }
 
             val asciiCandidates = mutableListOf<String>()
             var bank = 0
-            while (bank < result.bankCount) {
+            while (bank < result.bankCount && asciiCandidates.size < 500) {
                 val bankStart = bank * BANK_16K
                 val bankEnd = minOf(prgBytes.size, bankStart + BANK_16K)
                 var offset = 0
-                while (offset < bankEnd - bankStart) {
+                while (offset < bankEnd - bankStart && asciiCandidates.size < 500) {
                     val value = prgBytes[bankStart + offset].toInt() and 0xFF
                     if (value in 0x20..0x7E) {
                         val start = offset
@@ -913,7 +913,7 @@ internal object NesControlFlowAnalyzer {
                         while (offset < bankEnd - bankStart) {
                             val next = prgBytes[bankStart + offset].toInt() and 0xFF
                             if (next !in 0x20..0x7E) break
-                            if ((bank.toString() + ":" + offset) in codeBytes) break
+                            if (bank * BANK_16K + offset in codeBytes) break
                             bytes.append(next.toChar())
                             offset++
                         }
@@ -938,6 +938,7 @@ internal object NesControlFlowAnalyzer {
             result.dataReferences.filter { it.kind.contains("INDEXED") }
                 .distinctBy { it.targetBank.toString() + ":" + it.targetOffset }
                 .forEach { reference ->
+                    if (pointerTableCandidates.size >= 500) return@forEach
                     val start = reference.targetOffset.coerceAtLeast(0)
                     val end = minOf(
                         prgBytes.size - reference.targetBank * BANK_16K,
@@ -973,8 +974,8 @@ internal object NesControlFlowAnalyzer {
             out.appendLine("DecompileKIX · NES CODE / DATA CLASSIFICATION")
             out.appendLine("Reachable instruction bytes: " + codeBytes.size)
             out.appendLine("Referenced, non-code candidate bytes: " + dataBytes.size)
-            out.appendLine("ASCII text candidates: " + asciiCandidates.size)
-            out.appendLine("Possible indexed pointer tables: " + pointerTableCandidates.size)
+            out.appendLine("ASCII text candidates (capped at 500): " + asciiCandidates.size)
+            out.appendLine("Possible indexed pointer tables (capped at 500): " + pointerTableCandidates.size)
             out.appendLine("Unreached bytes are UNKNOWN, not automatically called data.")
             out.appendLine()
             out.appendLine("ROM DATA REFERENCES")
@@ -990,14 +991,19 @@ internal object NesControlFlowAnalyzer {
             out.appendLine()
             out.appendLine("POSSIBLE 16-BIT CODE POINTER TABLES")
             if (pointerTableCandidates.isEmpty()) out.appendLine("No high-confidence candidate found from indexed ROM reads.")
-            pointerTableCandidates.take(500).forEach { out.appendLine(it) }
+            pointerTableCandidates.forEach { out.appendLine(it) }
             out.appendLine()
             out.appendLine("ASCII / TEXT CANDIDATES (heuristic; may include coincidental printable bytes)")
-            asciiCandidates.take(500).forEach { out.appendLine(it) }
+            asciiCandidates.forEach { out.appendLine(it) }
             out.appendLine()
             out.appendLine("REFERENCED DATA CANDIDATES")
-            dataBytes.entries.take(12000).forEach { (key, ref) ->
-                out.appendLine(key + " referenced by bank" + ref.sourceBank + " 0x" + hex(ref.sourceAddress, 4))
+            dataBytes.entries.take(12000).forEach { (absolute, ref) ->
+                val targetBank = absolute / BANK_16K
+                val targetOffset = absolute % BANK_16K
+                out.appendLine(
+                    "bank" + targetBank + "+0x" + hex(targetOffset, 4) +
+                        " referenced by bank" + ref.sourceBank + " 0x" + hex(ref.sourceAddress, 4)
+                )
             }
             out.appendLine()
             out.appendLine("CLASSIFICATION RULES")
@@ -1116,8 +1122,8 @@ internal object NesControlFlowAnalyzer {
         val dataStarts = result.dataReferences.map {
             it.targetBank * BANK_16K + it.targetOffset
         }.toSet()
-        val rowPattern = Regex("^(bank\\\\d+)\\\\+([0-9A-Fa-f]{4})(\\\\s{2,}.*)$")
-        val statusSuffix = Regex("\\\\s+; \\\\[(REACHABLE_CODE|REFERENCED_DATA_CANDIDATE|UNREACHED_UNKNOWN)\\\\]$")
+        val rowPattern = Regex("^(bank\\d+)\\+([0-9A-Fa-f]{4})(\\s{2,}.*)$")
+        val statusSuffix = Regex("\\s+; \\[(REACHABLE_CODE|REFERENCED_DATA_CANDIDATE|UNREACHED_UNKNOWN)\\]$")
         val temporary = File(file.parentFile, file.name + ".annotating.tmp")
         try {
             file.bufferedReader(Charsets.UTF_8).useLines { lines ->
