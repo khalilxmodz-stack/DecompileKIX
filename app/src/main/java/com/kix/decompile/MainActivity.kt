@@ -254,7 +254,13 @@ private fun DecompileKixApp(
                     val extension = project.extension.uppercase(Locale.ROOT)
                     when {
                             ConsoleRomAnalyzer.supports(inputFile) ->
-                                ConsoleRomAnalyzer.analyze(inputFile, File(outputRoot, "console-rom"))
+                                ConsoleRomAnalyzer.analyze(inputFile, File(outputRoot, "console-rom")) { stage, current, total ->
+                                    activity?.runOnUiThread {
+                                        analysisMessage = if (total > 0 && stage.contains("Tracing")) {
+                                            "$stage · $current / $total states"
+                                        } else stage
+                                    }
+                                }
 
                             extension in setOf("ISO", "IMG", "MDF", "NRG") ||
                                 (extension == "BIN" && Iso9660Engine.supports(inputFile)) -> {
@@ -267,7 +273,13 @@ private fun DecompileKixApp(
                                         .take(8).toList()
                                 } else emptyList()
                                 val psxMessages = psxExecutables.mapIndexed { index, executable ->
-                                    ConsoleRomAnalyzer.analyze(executable, File(outputRoot, "console-rom/psx-$index"))
+                                    ConsoleRomAnalyzer.analyze(executable, File(outputRoot, "console-rom/psx-$index")) { stage, current, total ->
+                                        activity?.runOnUiThread {
+                                            analysisMessage = if (total > 0 && stage.contains("Tracing")) {
+                                                "$stage · $current / $total states"
+                                            } else stage
+                                        }
+                                    }
                                 }
                                 buildString {
                                     appendLine(isoMessage)
