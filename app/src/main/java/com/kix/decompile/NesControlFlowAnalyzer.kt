@@ -1112,31 +1112,39 @@ internal object NesControlFlowAnalyzer {
         }
 
         val codeStarts = result.functions.flatMap { it.instructions }
-            .map { it.bank.toString() + ":" + it.offset }.toSet()
+            .map { it.bank * BANK_16K + it.offset }.toSet()
         val dataStarts = result.dataReferences.map {
-            it.targetBank.toString() + ":" + it.targetOffset
+            it.targetBank * BANK_16K + it.targetOffset
         }.toSet()
-        val rowPattern = Regex("^(bank\\d+)\\+([0-9A-Fa-f]{4})(\\s{2,}.*)$")
-        val statusSuffix = Regex("\\s+; \\[(REACHABLE_CODE|REFERENCED_DATA_CANDIDATE|UNREACHED_UNKNOWN)\\]$")
-        val lines = file.readLines(Charsets.UTF_8)
-        file.writeText(buildString {
-            lines.forEach { originalLine ->
-                val line = originalLine.replace(statusSuffix, "")
-                val match = rowPattern.matchEntire(line)
-                if (match == null) appendLine(line)
-                else {
-                    val bank = match.groupValues[1].removePrefix("bank").toIntOrNull()
-                    val offset = match.groupValues[2].toIntOrNull(16)
-                    val key = if (bank != null && offset != null) bank.toString() + ":" + offset else ""
-                    val classification = when {
-                        key in codeStarts -> "[REACHABLE_CODE]"
-                        key in dataStarts -> "[REFERENCED_DATA_CANDIDATE]"
-                        else -> "[UNREACHED_UNKNOWN]"
+        val rowPattern = Regex("^(bank\\\\d+)\\\\+([0-9A-Fa-f]{4})(\\\\s{2,}.*)$")
+        val statusSuffix = Regex("\\\\s+; \\\\[(REACHABLE_CODE|REFERENCED_DATA_CANDIDATE|UNREACHED_UNKNOWN)\\\\]$")
+        val temporary = File(file.parentFile, file.name + ".annotating.tmp")
+        try {
+            file.bufferedReader(Charsets.UTF_8).useLines { lines ->
+                temporary.bufferedWriter(Charsets.UTF_8).use { writer ->
+                    lines.forEach { originalLine ->
+                        val line = originalLine.replace(statusSuffix, "")
+                        val match = rowPattern.matchEntire(line)
+                        if (match == null) {
+                            writer.appendLine(line)
+                        } else {
+                            val bank = match.groupValues[1].removePrefix("bank").toIntOrNull()
+                            val offset = match.groupValues[2].toIntOrNull(16)
+                            val key = if (bank != null && offset != null) bank * BANK_16K + offset else -1
+                            val classification = when {
+                                key in codeStarts -> "[REACHABLE_CODE]"
+                                key in dataStarts -> "[REFERENCED_DATA_CANDIDATE]"
+                                else -> "[UNREACHED_UNKNOWN]"
+                            }
+                            writer.appendLine(line + "  ; " + classification)
+                        }
                     }
-                    appendLine(line + "  ; " + classification)
                 }
             }
-        }, Charsets.UTF_8)
+            temporary.copyTo(file, overwrite = true)
+        } finally {
+            if (temporary.exists()) temporary.delete()
+        }
     }
 
     private fun functionName(
