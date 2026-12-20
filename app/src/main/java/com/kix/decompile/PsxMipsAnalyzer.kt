@@ -309,7 +309,7 @@ internal object PsxMipsAnalyzer {
         functions.values.forEach { work -> reachedStarts.addAll(work.instructions.keys) }
         var prologueCandidates = 0
         var offset = 0
-        while (offset + 20 <= bytes.size && prologueCandidates < MAX_PROLOGUE_CANDIDATES &&
+        while (offset + 28 <= bytes.size && prologueCandidates < MAX_PROLOGUE_CANDIDATES &&
             functions.size < MAX_FUNCTIONS
         ) {
             val word = readWord(bytes, offset)
@@ -380,7 +380,7 @@ internal object PsxMipsAnalyzer {
         )
         onProgress?.invoke("Writing call graph and overlay reports", expandedInstructions, MAX_REACHABLE_INSTRUCTIONS)
         writeCallGraph(outputDirectory, functions, functionNames, callEdges)
-        writeOverlayEvents(outputDirectory, bytes, loadAddress, functions, functionNames, callEdges, sourceRole)
+        writeOverlayEvents(outputDirectory, bytes, loadAddress, initialGp, functions, functionNames, callEdges, sourceRole)
         writePsyqMap(outputDirectory, signatureScan, symbols, functionNames)
         writeControlFlowJson(
             outputDirectory, functions, functionNames, callEdges, flowEdges,
@@ -537,6 +537,11 @@ internal object PsxMipsAnalyzer {
     ) {
         val root = File(output, "psx-functions")
         if (!root.exists() && !root.mkdirs()) error("Could not create PS1 function output folder.")
+        root.listFiles()?.filter {
+            it.isFile && it.extension.lowercase(Locale.ROOT) in setOf("asm", "c")
+        }?.forEach { stale ->
+            if (!stale.delete()) error("Could not replace stale PS1 function output: ${stale.name}")
+        }
         File(output, "psx-reachable-assembly.asm").bufferedWriter(Charsets.UTF_8).use { asm ->
             asm.appendLine("; Reachable MIPS R3000A code grouped by discovered function")
             asm.appendLine("; Source: " + sourceRole)
@@ -890,6 +895,7 @@ internal object PsxMipsAnalyzer {
         output: File,
         bytes: ByteArray,
         loadAddress: Long,
+        initialGp: Long,
         functions: Map<Long, FunctionWork>,
         names: Map<Long, String>,
         calls: Set<CallEdge>,
@@ -899,7 +905,7 @@ internal object PsxMipsAnalyzer {
             "LoadExec", "Exec", "Load", "CdRead", "CdReadSync",
             "CdSearchFile", "CdReadFile", "StSetStream"
         )
-        val stringReferences = findDiscFileStringReferences(bytes, loadAddress, functions)
+        val stringReferences = findDiscFileStringReferences(bytes, loadAddress, initialGp, functions)
         val referencesByFunction = stringReferences.groupBy { it.functionAddress }
         val events = mutableListOf<OverlayEvent>()
 
@@ -941,7 +947,7 @@ internal object PsxMipsAnalyzer {
                 out.appendLine("  " + event.note)
                 referencesByFunction[event.caller].orEmpty().distinctBy { it.fileName }.forEach { ref ->
                     out.append("  filename xref: ").append(ref.fileName)
-                        .append(" via ").append("$").append(registerNames[ref.register])
+                        .append(" via register ").append(registerNames[ref.register])
                         .append(" at 0x").append(hex(ref.instructionAddress)).appendLine()
                 }
             }
@@ -961,7 +967,7 @@ internal object PsxMipsAnalyzer {
                         refs.forEach { ref ->
                             out.append("    ").append(names[ref.functionAddress] ?: ("sub_" + hex(ref.functionAddress)))
                                 .append(" @0x").append(hex(ref.instructionAddress))
-                                .append(" uses $").append(registerNames[ref.register]).appendLine()
+                                .append(" uses register ").append(registerNames[ref.register]).appendLine()
                         }
                     }
                 }
@@ -982,6 +988,7 @@ internal object PsxMipsAnalyzer {
     private fun findDiscFileStringReferences(
         bytes: ByteArray,
         loadAddress: Long,
+        initialGp: Long,
         functions: Map<Long, FunctionWork>
     ): List<DiscStringReference> {
         val text = bytes.toString(Charsets.ISO_8859_1)
@@ -996,6 +1003,7 @@ internal object PsxMipsAnalyzer {
         val refs = LinkedHashMap<String, DiscStringReference>()
         functions.values.forEach { function ->
             val constants = HashMap<Int, Long>()
+            if (initialGp != 0L) constants[28] = initialGp and ADDRESS_MASK
             function.instructions.values.sortedBy { it.address }.forEach { instruction ->
                 val word = instruction.word
                 val uimm = word and 0xFFFFL
@@ -1029,6 +1037,19 @@ internal object PsxMipsAnalyzer {
                         val right = constants[rt]
                         if (left != null && right != null) value = (left - right) and ADDRESS_MASK
                     }
+                    "lw" -> {
+                        destination = rt
+                        val base = constants[rs]
+                        if (base != null) {
+                            val virtualAddress = (base + instruction.immediate.toLong()) and ADDRESS_MASK
+                            val physicalAddress = virtualAddress and 0x1FFF_FFFFL
+                            val physicalLoadAddress = loadAddress and 0x1FFF_FFFFL
+                            val memoryOffset = (physicalAddress - physicalLoadAddress).toInt()
+                            if (memoryOffset >= 0 && memoryOffset <= bytes.size - 4) {
+                                value = readWord(bytes, memoryOffset) and ADDRESS_MASK
+                            }
+                        }
+                    }
                     else -> {
                         destination = when (instruction.mnemonic) {
                             "lb", "lbu", "lh", "lhu", "lwl", "lw", "lwr",
@@ -1046,8 +1067,8 @@ internal object PsxMipsAnalyzer {
                     if (value != null) constants[destination] = value
                 }
 
-                constants.forEach { (register, constant) ->
-                    val fileName = stringsByAddress[constant and 0x1FFF_FFFFL] ?: return@forEach
+                constants.forEach registerLoop@ { (register, constant) ->
+                    val fileName = stringsByAddress[constant and 0x1FFF_FFFFL] ?: return@registerLoop
                     val key = function.address.toString() + ":" + instruction.address.toString() +
                         ":" + register.toString() + ":" + fileName.lowercase(Locale.ROOT)
                     refs.putIfAbsent(
