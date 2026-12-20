@@ -1217,10 +1217,14 @@ private fun listAnalysisReports(outputRoot: File): List<File> {
     )
     return roots.flatMap { root ->
         if (!root.isDirectory) emptyList()
-        else root.walkTopDown().filter {
-            it.isFile && it.extension.lowercase(Locale.ROOT) in setOf("txt", "asm", "c", "h", "json")
-        }.take(160).toList()
-    }.take(320)
+        else root.walkTopDown()
+            .onEnter { directory ->
+                directory.name !in setOf("nes-functions", "nes-asm-parts")
+            }
+            .filter {
+                it.isFile && it.extension.lowercase(Locale.ROOT) in setOf("txt", "asm", "c", "h", "json")
+            }.take(100).toList()
+    }.take(180)
 }
 
 private fun listExtractedFiles(root: File): List<File> {
