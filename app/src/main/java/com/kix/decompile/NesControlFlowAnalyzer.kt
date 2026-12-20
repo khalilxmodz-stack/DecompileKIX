@@ -219,7 +219,7 @@ internal object NesControlFlowAnalyzer {
         val bankSwitches = LinkedHashSet<BankSwitchEvent>()
         val callSites = LinkedHashMap<String, MutableList<CallSite>>()
         val returnEffects = LinkedHashMap<String, MutableSet<ReturnEffect>>()
-        val decodedInstructionKeys = HashSet<String>()
+        val decodedInstructionKeys = HashSet<Int>()
         var totalInstructions = 0
         var globalLimitReached = false
 
@@ -672,7 +672,7 @@ internal object NesControlFlowAnalyzer {
                     }
                 }
                 addGuess(
-                    "word table bank\${reference.targetBank}+0x\${hex(reference.targetOffset, 4)}",
+                    "word table bank${reference.targetBank}+0x${hex(reference.targetOffset, 4)}",
                     refs.filter { it.first.targetBank == reference.targetBank &&
                         it.first.targetOffset == reference.targetOffset },
                     entries
@@ -707,8 +707,8 @@ internal object NesControlFlowAnalyzer {
                         }
                     }
                     addGuess(
-                        "paired byte tables bank\${left.first.targetBank}+0x\${hex(left.first.targetOffset, 4)} / " +
-                            "0x\${hex(right.first.targetOffset, 4)}",
+                        "paired byte tables bank${left.first.targetBank}+0x${hex(left.first.targetOffset, 4)} / " +
+                            "0x${hex(right.first.targetOffset, 4)}",
                         listOf(left, right),
                         entries
                     )
@@ -725,11 +725,11 @@ internal object NesControlFlowAnalyzer {
             }
             if (recovered > 0) {
                 work.endReasons.add(
-                    "Recovered \$recovered heuristic indirect-dispatch target(s) from \${best.label}; " +
+                    "Recovered $recovered heuristic indirect-dispatch target(s) from ${best.label}; " +
                         "the case index/register must still be verified against runtime state."
                 )
                 warnings.add(
-                    "Heuristic jump-table recovery expanded \$recovered target(s) at 0x\${hex(from.address, 4)}. " +
+                    "Heuristic jump-table recovery expanded $recovered target(s) at 0x${hex(from.address, 4)}. " +
                         "Targets are candidate code paths, not proof of every switch case."
                 )
             }
@@ -818,7 +818,7 @@ internal object NesControlFlowAnalyzer {
             )
             work.instructions[instruction.key] = instruction
             // Count physical instructions once, not repeated executions under different states.
-            if (decodedInstructionKeys.add(instruction.key)) totalInstructions++
+            if (decodedInstructionKeys.add(instruction.bank * BANK_16K + instruction.offset)) totalInstructions++
             addDataAndHardwareReference(instruction, state)
 
             val writeAddress = if (mnemonic in storeMnemonics || mnemonic in rmwMnemonics) {
@@ -1011,7 +1011,7 @@ internal object NesControlFlowAnalyzer {
     fun uniqueInstructionCount(result: Result): Int =
         result.functions.asSequence()
             .flatMap { it.instructions.asSequence() }
-            .distinctBy { it.key }
+            .distinctBy { it.bank * BANK_16K + it.offset }
             .count()
 
     fun writeReports(

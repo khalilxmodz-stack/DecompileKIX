@@ -109,7 +109,7 @@ internal object NesPseudoCDecompiler {
                         c.append("    /* 0x${hex(row.address, 4)}  ${row.byteText}  ${row.mnemonic}")
                             .append(if (row.operand.isBlank()) "" else " ${row.operand}")
                             .appendLine(" */")
-                        c.append("    ").appendLine(translate(row, ramSymbols))
+                        c.append("    ").appendLine(translate(row))
                         translated++
                     }
                 }

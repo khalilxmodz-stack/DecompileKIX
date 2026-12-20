@@ -25,13 +25,13 @@ The NES pass now joins abstract states that reach the same physical PC, mapper s
 
 Indirect dispatch recovery scans indexed PRG references near unresolved indirect JMP / RTS sites. It tests little-endian word tables and paired low/high byte tables, and follows only candidates with multiple distinct executable-looking targets. Recovered case edges are labeled as **heuristic candidates**: the index base, mapper state and runtime case range must still be verified against the ROM or an execution trace. Unsupported or unproven paths remain unresolved rather than being silently treated as confirmed code.
 
-The original \`nes-pseudocode.c\` remains the instruction-oriented C lift for traceability. A separate \`nes-structured-pseudocode.c\` reconstructs conservative, single-entry backward loops as \`do/while\` and uses switch-like output for recovered X/Y indexed dispatches when possible. Irreducible control flow can still need \`goto\`; this is not recovery of the original game's C source. \`nes-structured-report.txt\` records how many loops were recognized and how many explicit gotos remain.
+The original `nes-pseudocode.c` remains the instruction-oriented C lift for traceability. A separate `nes-structured-pseudocode.c` reconstructs conservative, single-entry backward loops as `do/while` and uses switch-like output for recovered X/Y indexed dispatches when possible. Irreducible control flow can still need `goto`; this is not recovery of the original game's C source. `nes-structured-report.txt` records how many loops were recognized and how many explicit gotos remain.
 
-Counts now distinguish unique physical instructions from function-local instruction references. \`nes-data-map.txt\` reports a union of code, referenced-data, ASCII and pointer-table candidate bytes, the remaining unclassified bytes, and approximate classified coverage. Candidate categories can overlap or contain false positives; this is not a claim that every classified byte is definitely code or data.
+Counts now distinguish unique physical instructions from function-local instruction references. `nes-data-map.txt` reports a union of code, referenced-data, ASCII and pointer-table candidate bytes, the remaining unclassified bytes, and approximate classified coverage. Candidate categories can overlap or contain false positives; this is not a claim that every classified byte is definitely code or data.
 
-The game-RAM map includes clearly marked analyst hints for \`$0770\` (game mode) and \`$0774\` (frame-related state). For a particular ROM, place an override file at \`input/nes-symbols.json\`:
+The game-RAM map includes clearly marked analyst hints for `$0770` (game mode) and `$0774` (frame-related state). For a particular ROM, place an override file at `input/nes-symbols.json`:
 
-\`\`\`json
+```json
 {
   "symbols": [
     {
@@ -46,11 +46,11 @@ The game-RAM map includes clearly marked analyst hints for \`$0770\` (game mode)
     }
   ]
 }
-\`\`\`
+```
 
-Overrides are names to aid analysis, not proof of type or meaning. \`nes-ram-inference.txt\` also summarizes read/write patterns and basic role candidates.
+Overrides are names to aid analysis, not proof of type or meaning. `nes-ram-inference.txt` also summarizes read/write patterns and basic role candidates.
 
-For CHR-ROM cartridges, \`nes-chr-tiles/\` contains 16×16 tile PNG atlas pages (256 8×8 tiles per page, up to the preview cap), and \`nes-chr-tiles-index.txt\` describes them. Pixel values are palette-neutral 2bpp grayscale levels. The original \`chr-rom.bin\` is retained. Final colors, sprite/background palettes, nametables, attribute tables and live CHR-RAM contents are not reconstructed by this static preview.
+For CHR-ROM cartridges, `nes-chr-tiles/` contains 16×16 tile PNG atlas pages (256 8×8 tiles per page, up to the preview cap), and `nes-chr-tiles-index.txt` describes them. Pixel values are palette-neutral 2bpp grayscale levels. The original `chr-rom.bin` is retained. Final colors, sprite/background palettes, nametables, attribute tables and live CHR-RAM contents are not reconstructed by this static preview.
 
 ## PS2 VU Micro Mode extraction
 
