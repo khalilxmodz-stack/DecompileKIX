@@ -425,6 +425,417 @@ internal object PsxMipsAnalyzer {
             " delay slot(s), " + signatureScan.matches + " PsyQ match(es)."
     }
 
+    private fun writeFullDisassembly(
+        file: File,
+        bytes: ByteArray,
+        loadAddress: Long,
+        functions: Map<Long, FunctionWork>,
+        delaySlots: Set<Long>,
+        functionNames: Map<Long, String>,
+        symbols: Map<Long, String>,
+        cache: Map<Long, Instruction>
+    ) {
+        val reachable = HashSet<Long>()
+        functions.values.forEach { work -> reachable.addAll(work.instructions.keys) }
+        file.bufferedWriter(Charsets.UTF_8).use { out ->
+            out.appendLine("; DecompileKIX · PS1 MIPS R3000A / MIPS-I")
+            out.appendLine("; Fixed-width 4-byte words; little-endian")
+            out.appendLine("; Control-flow traversal starts at PS-X EXE PC0 and follows direct JAL/J/Jcc paths.")
+            out.appendLine("; R3000 delay-slot instructions are marked and retained.")
+            var offset = 0
+            while (offset + 4 <= bytes.size) {
+                val address = (loadAddress + offset.toLong()) and ADDRESS_MASK
+                val instruction = cache[address] ?: decodeWord(address, offset, readWord(bytes, offset))
+                val symbol = symbols[address]
+                if (symbol != null) {
+                    out.newLine()
+                    out.appendLine(symbol + ":")
+                } else if (functionNames.containsKey(address)) {
+                    out.newLine()
+                    out.appendLine(functionNames[address] + ":")
+                }
+                val raw = (0 until 4).joinToString(" ") {
+                    hex(bytes[offset + it].toLong() and 0xFF, 2)
+                }
+                val status = when {
+                    address in delaySlots -> "[DELAY_SLOT]"
+                    address in reachable -> "[REACHABLE_CODE]"
+                    else -> "[UNREACHED_WORD]"
+                }
+                out.append("0x").append(hex(address)).append("  ")
+                    .append(raw).append("  ")
+                    .append(instruction.mnemonic.padEnd(10))
+                    .append(instruction.operands)
+                    .append("  ; ").append(status).appendLine()
+                offset += 4
+            }
+            if (offset < bytes.size) {
+                out.newLine()
+                out.appendLine("; Trailing non-word bytes are preserved as raw data:")
+                while (offset < bytes.size) {
+                    out.append("0x").append(hex((loadAddress + offset).toLong()))
+                        .append("  .byte 0x").append(hex(bytes[offset].toLong() and 0xFF, 2)).appendLine()
+                    offset++
+                }
+            }
+            out.newLine()
+            out.appendLine("; Legend: REACHABLE_CODE=traced from PC0/calls/signatures/prologues; DELAY_SLOT=R3000 instruction executed before branch/jump; UNREACHED_WORD=aligned raw word not proven to be code.")
+        }
+    }
+
+    private fun writeFunctionOutputs(
+        output: File,
+        functions: Map<Long, FunctionWork>,
+        names: Map<Long, String>,
+        symbols: Map<Long, String>,
+        calls: Set<CallEdge>,
+        edges: Set<FlowEdge>,
+        delaySlots: Set<Long>,
+        sourceRole: String
+    ) {
+        val root = File(output, "psx-functions")
+        if (!root.exists() && !root.mkdirs()) error("Could not create PS1 function output folder.")
+        File(output, "psx-reachable-assembly.asm").bufferedWriter(Charsets.UTF_8).use { asm ->
+            asm.appendLine("; Reachable MIPS R3000A code grouped by discovered function")
+            asm.appendLine("; Source: " + sourceRole)
+            functions.values.sortedBy { it.address }.forEach { function ->
+                val name = names[function.address] ?: ("sub_" + hex(function.address))
+                asm.newLine()
+                asm.appendLine("; ===== " + name + " @ 0x" + hex(function.address) + " [" + sourceRole + "] =====")
+                function.instructions.values.sortedBy { it.address }.forEach { instruction ->
+                    asm.append("0x").append(hex(instruction.address)).append("  ")
+                        .append(hex(instruction.word, 8)).append("  ")
+                        .append(instruction.mnemonic.padEnd(10))
+                        .append(instruction.operands)
+                        .appendLine(if (instruction.address in delaySlots) " ; [DELAY SLOT]" else "")
+                }
+            }
+        }
+
+        File(output, "psx-pseudocode.h").writeText(
+            "#ifndef DECOMPILEKIX_PSX_PSEUDOCODE_H\n" +
+                "#define DECOMPILEKIX_PSX_PSEUDOCODE_H\n" +
+                "#include <stdint.h>\n" +
+                "typedef struct { uint32_t r[32], hi, lo, pc; } psx_cpu_t;\n" +
+                "extern uint8_t psx_load8(psx_cpu_t *, uint32_t);\n" +
+                "extern uint16_t psx_load16(psx_cpu_t *, uint32_t);\n" +
+                "extern uint32_t psx_load32(psx_cpu_t *, uint32_t);\n" +
+                "extern void psx_store8(psx_cpu_t *, uint32_t, uint8_t);\n" +
+                "extern void psx_store16(psx_cpu_t *, uint32_t, uint16_t);\n" +
+                "extern void psx_store32(psx_cpu_t *, uint32_t, uint32_t);\n" +
+                "extern void psx_execute_gte(psx_cpu_t *, uint32_t);\n" +
+                "extern void psx_execute_cop0(psx_cpu_t *, uint32_t);\n" +
+                "#endif\n",
+            Charsets.UTF_8
+        )
+
+        File(output, "psx-pseudocode.c").bufferedWriter(Charsets.UTF_8).use { c ->
+            c.appendLine("/* DecompileKIX · PS1 R3000A instruction-level pseudo-C. */")
+            c.appendLine("/* Delay slots are emitted before the associated branch/jump. */")
+            c.appendLine("#include \"psx-pseudocode.h\"")
+            c.newLine()
+            functions.values.sortedBy { it.address }.forEach { function ->
+                c.append(renderPseudoCFunction(function, names, calls, delaySlots, sourceRole))
+                c.newLine()
+            }
+        }
+
+        functions.values.sortedBy { it.address }.forEach { function ->
+            val name = names[function.address] ?: ("sub_" + hex(function.address))
+            val safe = name.lowercase(Locale.ROOT)
+                .replace(Regex("[^a-z0-9_]+"), "_").take(70)
+            File(root, safe + "_" + hex(function.address) + ".asm").bufferedWriter(Charsets.UTF_8).use { out ->
+                out.appendLine("; " + name + " @ 0x" + hex(function.address) + " [" + sourceRole + "]")
+                function.instructions.values.sortedBy { it.address }.forEach { instruction ->
+                    out.append("0x").append(hex(instruction.address)).append("  ")
+                        .append(hex(instruction.word, 8)).append("  ")
+                        .append(instruction.mnemonic.padEnd(10))
+                        .append(instruction.operands)
+                        .appendLine(if (instruction.address in delaySlots) " ; [DELAY SLOT]" else "")
+                }
+            }
+            File(root, safe + "_" + hex(function.address) + ".c").writeText(
+                "#include \"../psx-pseudocode.h\"\n\n" +
+                    renderPseudoCFunction(function, names, calls, delaySlots, sourceRole),
+                Charsets.UTF_8
+            )
+        }
+    }
+
+    private fun renderPseudoCFunction(
+        function: FunctionWork,
+        names: Map<Long, String>,
+        calls: Set<CallEdge>,
+        delaySlots: Set<Long>,
+        sourceRole: String
+    ): String {
+        val name = names[function.address] ?: ("sub_" + hex(function.address))
+        val ordered = function.instructions.values.sortedBy { it.address }
+        val byAddress = function.instructions
+        val emitted = HashSet<Long>()
+        val out = StringBuilder()
+        out.appendLine("/* " + name + " @ 0x" + hex(function.address) + " | " + sourceRole + " */")
+        out.appendLine("void psx_fn_" + hex(function.address) + "(psx_cpu_t *cpu) {")
+        var index = 0
+        while (index < ordered.size) {
+            val instruction = ordered[index]
+            if (!emitted.add(instruction.address)) {
+                index++
+                continue
+            }
+            out.append("L_").append(hex(instruction.address)).appendLine(":")
+            if (instruction.flow != FlowKind.NONE) {
+                val delayAddress = (instruction.address + 4L) and ADDRESS_MASK
+                val delay = byAddress[delayAddress]
+                if (delay != null && emitted.add(delayAddress)) {
+                    out.append("    /* delay slot at 0x").append(hex(delayAddress)).appendLine(" */")
+                    out.append("    ").append(renderBasicOperation(delay)).appendLine()
+                }
+                when (instruction.flow) {
+                    FlowKind.CONDITIONAL -> {
+                        val condition = (instruction.branchCondition ?: "0")
+                            .replace(Regex("\\$([a-zA-Z0-9]+)")) { match ->
+                                val register = match.groupValues[1].lowercase(Locale.ROOT)
+                                val registerIndex = registerNames.indexOf(register).coerceAtLeast(0)
+                                "cpu->r[" + registerIndex + "]"
+                            }
+                        val target = instruction.target
+                        val targetLabel = if (target != null && byAddress.containsKey(target)) "L_" + hex(target) else "psx_external_branch"
+                        val fallthrough = "L_" + hex((instruction.address + 8L) and ADDRESS_MASK)
+                        out.append("    if (").append(condition).append(") goto ").append(targetLabel)
+                            .append("; else goto ").append(fallthrough).appendLine(";")
+                    }
+                    FlowKind.CALL -> {
+                        val target = instruction.target
+                        if (target != null && names.containsKey(target)) {
+                            out.append("    psx_fn_").append(hex(target)).appendLine("(cpu);")
+                        } else {
+                            out.append("    /* external JAL target 0x").append(hex(target ?: 0)).appendLine(" */")
+                        }
+                        out.append("    goto L_").append(hex((instruction.address + 8L) and ADDRESS_MASK)).appendLine(";")
+                    }
+                    FlowKind.JUMP -> {
+                        val target = instruction.target
+                        if (target != null && byAddress.containsKey(target)) {
+                            out.append("    goto L_").append(hex(target)).appendLine(";")
+                        } else {
+                            out.append("    /* jump outside this function to 0x").append(hex(target ?: 0)).appendLine(" */")
+                            out.appendLine("    return;")
+                        }
+                    }
+                    FlowKind.RETURN -> out.appendLine("    return;")
+                    FlowKind.INDIRECT_JUMP -> out.appendLine("    return; /* unresolved jr register after delay slot */")
+                    FlowKind.INDIRECT_CALL -> {
+                        out.appendLine("    /* jalr: dynamic target; link register is set by the runtime */")
+                        out.append("    goto L_").append(hex((instruction.address + 8L) and ADDRESS_MASK)).appendLine(";")
+                    }
+                    FlowKind.NONE -> Unit
+                }
+                index++
+                continue
+            }
+            out.append("    ").append(renderBasicOperation(instruction)).appendLine()
+            index++
+        }
+        if (ordered.isEmpty() || ordered.last().flow !in setOf(FlowKind.RETURN, FlowKind.INDIRECT_JUMP)) {
+            out.appendLine("    return;")
+        }
+        out.appendLine("}")
+        return out.toString()
+    }
+
+    private fun renderBasicOperation(instruction: Instruction): String {
+        val m = instruction.mnemonic
+        val word = instruction.word
+        val rs = ((word ushr 21) and 31).toInt()
+        val rt = ((word ushr 16) and 31).toInt()
+        val rd = ((word ushr 11) and 31).toInt()
+        val sh = ((word ushr 6) and 31).toInt()
+        val imm = (word and 0xFFFF).toInt().toShort().toInt()
+        fun r(index: Int) = "cpu->r[" + index + "]"
+        val address = r(rs) + " + (int32_t)" + imm
+        return when (m) {
+            "nop" -> "/* nop */"
+            "add", "addu" -> r(rd) + " = " + r(rs) + " + " + r(rt) + ";"
+            "sub", "subu" -> r(rd) + " = " + r(rs) + " - " + r(rt) + ";"
+            "and" -> r(rd) + " = " + r(rs) + " & " + r(rt) + ";"
+            "or" -> r(rd) + " = " + r(rs) + " | " + r(rt) + ";"
+            "xor" -> r(rd) + " = " + r(rs) + " ^ " + r(rt) + ";"
+            "nor" -> r(rd) + " = ~(" + r(rs) + " | " + r(rt) + ");"
+            "slt" -> r(rd) + " = ((int32_t)" + r(rs) + " < (int32_t)" + r(rt) + ");"
+            "sltu" -> r(rd) + " = (" + r(rs) + " < " + r(rt) + ");"
+            "addi", "addiu" -> r(rt) + " = " + r(rs) + " + (int32_t)" + imm + ";"
+            "andi" -> r(rt) + " = " + r(rs) + " & 0x" + hex(word and 0xFFFF, 4) + ";"
+            "ori" -> r(rt) + " = " + r(rs) + " | 0x" + hex(word and 0xFFFF, 4) + ";"
+            "xori" -> r(rt) + " = " + r(rs) + " ^ 0x" + hex(word and 0xFFFF, 4) + ";"
+            "lui" -> r(rt) + " = 0x" + hex((word and 0xFFFF) shl 16, 8) + ";"
+            "sll", "srl", "sra" -> r(rd) + " = " + r(rt) + (if (m == "sll") " << " else " >> ") + sh + ";"
+            "lb", "lbu" -> r(rt) + " = psx_load8(cpu, " + address + ");"
+            "lh", "lhu" -> r(rt) + " = psx_load16(cpu, " + address + ");"
+            "lw" -> r(rt) + " = psx_load32(cpu, " + address + ");"
+            "sb" -> "psx_store8(cpu, " + address + ", (uint8_t)" + r(rt) + ");"
+            "sh" -> "psx_store16(cpu, " + address + ", (uint16_t)" + r(rt) + ");"
+            "sw" -> "psx_store32(cpu, " + address + ", " + r(rt) + ");"
+            "mfc0", "mtc0", "rfe" -> "psx_execute_cop0(cpu, 0x" + hex(word, 8) + ");"
+            "mfc2", "cfc2", "mtc2", "ctc2", "lwc2", "swc2" ->
+                "psx_execute_gte(cpu, 0x" + hex(word, 8) + ");"
+            else -> "/* " + m + " " + instruction.operands + " */"
+        }
+    }
+
+    private fun writeCallGraph(
+        output: File,
+        functions: Map<Long, FunctionWork>,
+        names: Map<Long, String>,
+        calls: Set<CallEdge>
+    ) {
+        File(output, "psx-call-graph.txt").bufferedWriter(Charsets.UTF_8).use { out ->
+            out.appendLine("DecompileKIX · PS1 CALL GRAPH")
+            out.appendLine("digraph PS1 {")
+            functions.keys.sorted().forEach { address ->
+                out.append("  \"").append(hex(address)).append("\" [label=\"")
+                    .append(names[address] ?: ("sub_" + hex(address))).append("\\n0x")
+                    .append(hex(address)).appendLine("\"];")
+            }
+            calls.forEach { edge ->
+                out.append("  \"").append(hex(edge.caller)).append("\" -> \"")
+                    .append(hex(edge.target)).append("\" [label=\"0x")
+                    .append(hex(edge.from)).appendLine("\"];")
+            }
+            out.appendLine("}")
+            out.appendLine()
+            calls.forEach { edge ->
+                out.append(names[edge.caller] ?: ("sub_" + hex(edge.caller)))
+                    .append(" -> ").append(names[edge.target] ?: ("sub_" + hex(edge.target)))
+                    .append(" @ 0x").append(hex(edge.from)).appendLine()
+            }
+        }
+    }
+
+    private fun writeOverlayEvents(
+        output: File,
+        bytes: ByteArray,
+        functions: Map<Long, FunctionWork>,
+        names: Map<Long, String>,
+        calls: Set<CallEdge>,
+        sourceRole: String
+    ) {
+        val loaderApis = setOf("LoadExec", "Exec", "Load", "CdRead", "CdReadSync", "CdSearchFile", "CdReadFile", "StSetStream")
+        val events = mutableListOf<OverlayEvent>()
+        calls.forEach { edge ->
+            val api = names[edge.target] ?: return@forEach
+            val loader = loaderApis.firstOrNull { api.equals(it, true) || api.startsWith(it + "_", true) }
+                ?: return@forEach
+            events.add(OverlayEvent(edge.from, edge.caller, loader,
+                "Loader is statically referenced. File, destination buffer and byte count may be runtime-derived."))
+        }
+        val fileNames = findDiscFileStrings(bytes)
+        File(output, "psx-overlay-events.txt").bufferedWriter(Charsets.UTF_8).use { out ->
+            out.appendLine("DecompileKIX · PS1 DISC / OVERLAY LOAD CANDIDATES")
+            out.appendLine("Analyzed source: " + sourceRole)
+            out.appendLine("Static analysis only; game code is never executed.")
+            if (events.isEmpty()) out.appendLine("No call to a signature-identified CD/EXEC loader was found.")
+            events.forEach { event ->
+                out.append("LOAD_EVENT candidate @0x").append(hex(event.address))
+                    .append(" caller=").append(names[event.caller] ?: ("sub_" + hex(event.caller)))
+                    .append(" api=").appendLine(event.api)
+                out.appendLine("  " + event.note)
+                fileNames.forEach { out.appendLine("  disk filename candidate: " + it) }
+            }
+            out.newLine()
+            out.appendLine("DISC FILENAME STRINGS")
+            if (fileNames.isEmpty()) out.appendLine("No recognizable .EXE/.OVL/.BIN/.DAT/.IRX/.STR filenames were found.")
+            else fileNames.forEach { out.appendLine("- " + it) }
+            out.newLine()
+            out.appendLine("Function source colors: MAIN executable = GREEN; separately analyzed overlay candidate = ORANGE.")
+            out.appendLine("Headerless overlays still need a load address; recover it from loader arguments or game-specific metadata.")
+        }
+    }
+
+    private fun findDiscFileStrings(bytes: ByteArray): List<String> {
+        val text = bytes.toString(Charsets.ISO_8859_1)
+        val pattern = Regex("(?i)[A-Z0-9_./\\\\-]{2,48}\\.(?:EXE|OVL|OVR|BIN|DAT|IRX|STR|SEQ)(?:;1)?")
+        return pattern.findAll(text).map { it.value }.distinct().take(300).toList()
+    }
+
+    private fun writePsyqMap(
+        output: File,
+        scan: PsyqSignatureDatabase.ScanResult,
+        symbols: Map<Long, String>,
+        functions: Map<Long, String>
+    ) {
+        File(output, "psx-psyq-symbols.txt").bufferedWriter(Charsets.UTF_8).use { out ->
+            out.appendLine("DecompileKIX · PsyQ SDK SIGNATURE MAP")
+            out.appendLine("Signature patterns loaded: " + scan.patternCount)
+            out.appendLine("Matched patterns: " + scan.matches)
+            out.appendLine("Unique named addresses: " + symbols.size)
+            out.newLine()
+            symbols.toSortedMap().forEach { (address, name) ->
+                out.append("0x").append(hex(address)).append("  ").append(name)
+                if (functions.containsKey(address)) out.append("  [FUNCTION]")
+                out.appendLine()
+            }
+            if (scan.patternCount == 0) {
+                out.appendLine("No signature pack was bundled.")
+                out.appendLine("Put JSON signature files in <project>/input/psyq-signatures/ to enable byte-pattern matching.")
+                out.appendLine("Supported fields: name, sig (bytes with ?? wildcards), labels[{name,offset}].")
+            }
+        }
+    }
+
+    private fun writeControlFlowJson(
+        output: File,
+        functions: Map<Long, FunctionWork>,
+        names: Map<Long, String>,
+        calls: Set<CallEdge>,
+        edges: Set<FlowEdge>,
+        delaySlots: Set<Long>,
+        sourceRole: String,
+        signatures: PsyqSignatureDatabase.ScanResult
+    ) {
+        File(output, "psx-control-flow.json").bufferedWriter(Charsets.UTF_8).use { out ->
+            out.appendLine("{")
+            out.appendLine("  \"sourceRole\": \"" + jsonEscape(sourceRole) + "\",")
+            out.appendLine("  \"functionCount\": " + functions.size + ",")
+            out.appendLine("  \"callCount\": " + calls.size + ",")
+            out.appendLine("  \"delaySlotCount\": " + delaySlots.size + ",")
+            out.appendLine("  \"psyqSignatureMatches\": " + signatures.matches + ",")
+            out.append("  \"functions\": [")
+            functions.values.sortedBy { it.address }.forEachIndexed { index, function ->
+                if (index > 0) out.append(",")
+                out.append("{\"address\":").append(function.address.toString())
+                    .append(",\"name\":\"").append(jsonEscape(names[function.address] ?: ("sub_" + hex(function.address))))
+                    .append("\",\"source\":\"").append(jsonEscape(sourceRole))
+                    .append("\",\"color\":\"").append(if (sourceRole.contains("OVERLAY", true)) "ORANGE" else "GREEN")
+                    .append("\",\"instructionCount\":").append(function.instructions.size.toString()).append("}")
+            }
+            out.appendLine("],")
+            out.append("  \"calls\": [")
+            calls.forEachIndexed { index, edge ->
+                if (index > 0) out.append(",")
+                out.append("{\"from\":").append(edge.from.toString())
+                    .append(",\"target\":").append(edge.target.toString())
+                    .append(",\"caller\":").append(edge.caller.toString()).append("}")
+            }
+            out.appendLine("],")
+            out.append("  \"delaySlots\": [")
+            delaySlots.sorted().forEachIndexed { index, address ->
+                if (index > 0) out.append(",")
+                out.append(address.toString())
+            }
+            out.appendLine("],")
+            out.append("  \"edges\": [")
+            edges.forEachIndexed { index, edge ->
+                if (index > 0) out.append(",")
+                out.append("{\"from\":").append(edge.from.toString())
+                    .append(",\"to\":").append(edge.to?.toString() ?: "null")
+                    .append(",\"kind\":\"").append(jsonEscape(edge.kind)).append("\"}")
+            }
+            out.appendLine("]")
+            out.appendLine("}")
+        }
+    }
+
     private fun decodeWord(address: Long, offset: Int, word: Long): Instruction {
         val op = ((word ushr 26) and 0x3F).toInt()
         val rs = ((word ushr 21) and 31).toInt()
