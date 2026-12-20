@@ -53,7 +53,8 @@ object Iso9660Engine {
         if (!file.isFile) return false
         return runCatching {
             val source = resolveImageSource(file) ?: return@runCatching false
-            if (source.imageFile.length() < 16L * BLOCK_SIZE + source.baseOffset + 7L) return@runCatching false
+            val minimumDescriptorEnd = source.baseOffset + (source.sectorSize ?: BLOCK_SIZE).toLong() * 16L + 7L
+            if (source.imageFile.length() < minimumDescriptorEnd) return@runCatching false
             RandomAccessFile(source.imageFile, "r").use { detectLayout(it, source) != null }
         }.getOrDefault(false)
     }
@@ -262,6 +263,13 @@ object Iso9660Engine {
             if (!outputDirectory.exists()) outputDirectory.mkdirs()
             val reportFile = File(outputDirectory, "analysis.txt")
             reportFile.writeText(report, Charsets.UTF_8)
+            File(outputDirectory, "boot-entry.txt").writeText(
+                bootEntry?.path ?: "",
+                Charsets.UTF_8
+            )
+            if (systemCnf != null) {
+                File(outputDirectory, "system-cnf.txt").writeText(cnfText, Charsets.UTF_8)
+            }
             val bootSummary = when {
                 bootPath != null && bootEntry != null -> " · boot ELF: ${bootEntry.name}"
                 bootPath != null -> " · boot target not found"
