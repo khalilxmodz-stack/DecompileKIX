@@ -157,8 +157,8 @@ internal object ConsoleRomAnalyzer {
             "|" + prgOffset + "|" + prgSize + "|" + chrSize
         val sourceManifest = File(out, "nes-source-cache.meta")
         val allExtractedFilesPresent = prg.isFile && prg.length() == prgSize &&
-            (!trainerFlag || (trainer?.isFile == true && trainer.length() == trainerSize)) &&
-            (chrSize == 0L || (chr?.isFile == true && chr.length() == chrSize))
+            (!trainerFlag || (trainer != null && trainer.isFile && trainer.length() == trainerSize)) &&
+            (chrSize == 0L || (chr != null && chr.isFile && chr.length() == chrSize))
         val canReuseExtractedFiles = allExtractedFilesPresent &&
             runCatching { sourceManifest.readText(Charsets.UTF_8) == sourceStamp }.getOrDefault(false)
         if (!canReuseExtractedFiles) {
