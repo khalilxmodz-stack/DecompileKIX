@@ -142,7 +142,7 @@ internal object PsyqSignatureDatabase {
 
     private fun isUsefulFunctionName(name: String): Boolean {
         val value = name.trim()
-        if (!value.matches(Regex("[A-Za-z_][A-Za-z0-9_.$@]{1,63}"))) return false
+        if (!value.matches(Regex("[A-Za-z_][A-Za-z0-9_.]{1,63}"))) return false
         return !value.equals("OBJ", true) &&
             !value.equals("UNKNOWN", true) &&
             !value.equals("ANONYMOUS", true) &&
