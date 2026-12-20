@@ -258,7 +258,9 @@ private fun DecompileKixApp(
                         val outputRoot = File(project.folderPath, "output")
                     val extension = project.extension.uppercase(Locale.ROOT)
                     when {
-                            ConsoleRomAnalyzer.supportsPsxExecutable(inputFile) ->
+                            // Route both console formats through the shared analyzer.
+                            // PS-X EXE and iNES/NES 2.0 are selected by their own file signatures.
+                            ConsoleRomAnalyzer.supports(inputFile) ->
                                 ConsoleRomAnalyzer.analyze(inputFile, File(outputRoot, "console-rom")) { stage, current, total ->
                                     activity?.runOnUiThread {
                                         analysisMessage = if (total > 0 && stage.contains("Tracing")) {
@@ -784,6 +786,7 @@ private fun ProjectDetails(
     val canDisassemble = canAnalyzeElf &&
         importedInput?.let { ElfAnalyzer.supportsDisassembly(it) } == true
     val canAnalyzeConsole = importedInput?.let { ConsoleRomAnalyzer.supports(it) } == true
+    val isPsxExecutable = importedInput?.let { ConsoleRomAnalyzer.supportsPsxExecutable(it) } == true
     val ps2VuEligible = File(project.folderPath, "output/ps2-vu-eligible.txt").isFile
     val canExtractVuMicro = canAnalyzeElf || (canAnalyzeIso && ps2VuEligible)
     val sourceFiles = remember(project.folderPath, refreshToken) {
@@ -858,9 +861,13 @@ private fun ProjectDetails(
         }
         if (canAnalyzeConsole) {
             EngineActionCard(
-                title = "PS1 / NES · Console analyzer",
-                description = "PS-X EXE: start from PC0, decode MIPS R3000A/GTE, trace JAL and branch delay slots, detect functions, PsyQ signatures and disc overlay candidates. Existing NES analysis remains available.",
-                buttonText = "Analyze console ROM / EXE",
+                title = if (isPsxExecutable) "PlayStation 1 · PS-X EXE analyzer" else "Nintendo NES · 6502 ROM analyzer",
+                description = if (isPsxExecutable) {
+                    "Start from PS-X EXE PC0, decode MIPS R3000A/GTE, trace JAL and branch delay slots, detect functions, PsyQ signatures and disc overlay candidates."
+                } else {
+                    "Parse iNES / NES 2.0 ROMs, trace 6502 code from NMI/RESET/IRQ vectors, track NROM/CNROM/UxROM/MMC1/MMC3/AxROM banks, and export Assembly, function reports and pseudo-C."
+                },
+                buttonText = if (isPsxExecutable) "Analyze PS-X EXE" else "Analyze NES ROM",
                 busyText = "Analyzing console file...",
                 busy = isDecompiling,
                 tint = Mint,
@@ -1369,6 +1376,7 @@ private fun ToolsScreen() {
         ToolCard(Icons.Filled.Android, "APK / DEX", "JADX: Java source and Android resource decompilation", "ACTIVE · ON DEVICE", Mint)
         ToolCard(Icons.Filled.Memory, "PS2 ELF / VU", "R5900 + MMI, VU0 Macro and VIF MPG VU Micro extraction with raw binary exports", "ACTIVE · ON DEVICE", Sky)
         ToolCard(Icons.Filled.DiscFull, "ISO / Disk image", "ISO 9660 tree, PS1 BOOT / PS2 BOOT2 metadata, IRX inventory and extraction", "ACTIVE · ON DEVICE", Violet)
+        ToolCard(Icons.Filled.Memory, "Nintendo NES", "iNES / NES 2.0 · 6502 vector-led tracing, mapper-aware PRG banks, function discovery, Assembly and pseudo-C", "ACTIVE · ON DEVICE", Amber)
         ToolCard(Icons.Filled.Code, "PlayStation 1", "PS-X EXE PC0/GP0, MIPS R3000A + GTE, branch delay slots, PsyQ signatures and overlay analysis", "ACTIVE · ON DEVICE", Mint)
         ToolCard(Icons.Filled.Archive, "Archives & data", "ZIP inspection and structured file extraction", "BASIC IMPORT", Amber)
         Card(colors = CardDefaults.cardColors(containerColor = Panel), shape = RoundedCornerShape(16.dp)) {
