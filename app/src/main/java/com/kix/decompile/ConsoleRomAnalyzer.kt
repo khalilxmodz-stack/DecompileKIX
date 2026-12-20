@@ -98,6 +98,19 @@ internal object ConsoleRomAnalyzer {
         }
     }
 
+    private fun findPsyqSignatureRoot(input: File): File {
+        var directory: File? = input.absoluteFile.parentFile
+        val fallback = File(input.parentFile, "psyq-signatures")
+        while (directory != null) {
+            val direct = File(directory, "psyq-signatures")
+            if (direct.isDirectory) return direct
+            val projectInput = File(directory, "input/psyq-signatures")
+            if (projectInput.isDirectory) return projectInput
+            directory = directory.parentFile
+        }
+        return fallback
+    }
+
     private fun analyzePsx(
         input: File,
         raf: RandomAccessFile,
@@ -163,7 +176,7 @@ internal object ConsoleRomAnalyzer {
         }, Charsets.UTF_8)
 
         onProgress?.invoke("Reading PS-X EXE header and initial registers", 1, 5)
-        val signatureRoot = File(input.parentFile, "psyq-signatures")
+        val signatureRoot = findPsyqSignatureRoot(input)
         val resultMessage = PsxMipsAnalyzer.analyze(
             input.name,
             out,
