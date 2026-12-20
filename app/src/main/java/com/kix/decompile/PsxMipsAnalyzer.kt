@@ -73,6 +73,169 @@ internal object PsxMipsAnalyzer {
             ((bytes[offset + 2].toLong() and 0xFF) shl 16) or
             ((bytes[offset + 3].toLong() and 0xFF) shl 24)
 
+    private fun decodeWord(address: Long, offset: Int, word: Long): Instruction {
+        val op = ((word ushr 26) and 0x3F).toInt()
+        val rs = ((word ushr 21) and 31).toInt()
+        val rt = ((word ushr 16) and 31).toInt()
+        val rd = ((word ushr 11) and 31).toInt()
+        val sh = ((word ushr 6) and 31).toInt()
+        val fn = (word and 0x3F).toInt()
+        val imm = (word and 0xFFFF).toInt().toShort().toInt()
+        val uimm = (word and 0xFFFF).toInt()
+        val jumpTarget = (((address + 4L) and 0xF0000000L) or ((word and 0x03FFFFFFL) shl 2)) and ADDRESS_MASK
+        val branchTarget = (address + 4L + (imm.toLong() shl 2)) and ADDRESS_MASK
+        val r = "\$" + registerNames[rs]
+        val t = "\$" + registerNames[rt]
+        val d = "\$" + registerNames[rd]
+        val simm = if (imm < 0) "-0x" + hex((-imm).toLong()) else "0x" + hex(imm.toLong())
+        val ui = "0x" + hex(uimm.toLong())
+        val mem = simm + "(" + r + ")"
+
+        fun ins(
+            name: String,
+            args: String = "",
+            flow: FlowKind = FlowKind.NONE,
+            target: Long? = null,
+            condition: String? = null
+        ) = Instruction(address, offset, word, name, args, flow, target, condition, rs, rt, rd, imm)
+
+        if (word == 0L) return ins("nop")
+        return when (op) {
+            0x00 -> when (fn) {
+                0x00 -> ins("sll", "$d, $t, $sh")
+                0x02 -> ins("srl", "$d, $t, $sh")
+                0x03 -> ins("sra", "$d, $t, $sh")
+                0x04 -> ins("sllv", "$d, $t, $r")
+                0x06 -> ins("srlv", "$d, $t, $r")
+                0x07 -> ins("srav", "$d, $t, $r")
+                0x08 -> ins("jr", r, if (rs == 31) FlowKind.RETURN else FlowKind.INDIRECT_JUMP)
+                0x09 -> ins("jalr", "$d, $r", FlowKind.INDIRECT_CALL)
+                0x0C -> ins("syscall", "0x" + hex((word ushr 6) and 0xFFFFF))
+                0x0D -> ins("break", "0x" + hex((word ushr 6) and 0xFFFFF))
+                0x10 -> ins("mfhi", d)
+                0x11 -> ins("mthi", r)
+                0x12 -> ins("mflo", d)
+                0x13 -> ins("mtlo", r)
+                0x18 -> ins("mult", "$r, $t")
+                0x19 -> ins("multu", "$r, $t")
+                0x1A -> ins("div", "$r, $t")
+                0x1B -> ins("divu", "$r, $t")
+                0x20 -> ins("add", "$d, $r, $t")
+                0x21 -> ins("addu", "$d, $r, $t")
+                0x22 -> ins("sub", "$d, $r, $t")
+                0x23 -> ins("subu", "$d, $r, $t")
+                0x24 -> ins("and", "$d, $r, $t")
+                0x25 -> ins("or", "$d, $r, $t")
+                0x26 -> ins("xor", "$d, $r, $t")
+                0x27 -> ins("nor", "$d, $r, $t")
+                0x2A -> ins("slt", "$d, $r, $t")
+                0x2B -> ins("sltu", "$d, $r, $t")
+                else -> ins(".word", "0x" + hex(word))
+            }
+            0x01 -> {
+                val pair = when (rt) {
+                    0x00 -> "bltz" to (r + " < 0")
+                    0x01 -> "bgez" to (r + " >= 0")
+                    0x10 -> "bltzal" to (r + " < 0")
+                    0x11 -> "bgezal" to (r + " >= 0")
+                    else -> null
+                }
+                if (pair == null) ins(".word", "0x" + hex(word))
+                else ins(pair.first, r + ", 0x" + hex(branchTarget), FlowKind.CONDITIONAL, branchTarget, pair.second)
+            }
+            0x02 -> ins("j", "0x" + hex(jumpTarget), FlowKind.JUMP, jumpTarget)
+            0x03 -> ins("jal", "0x" + hex(jumpTarget), FlowKind.CALL, jumpTarget)
+            0x04 -> ins("beq", "$r, $t, 0x" + hex(branchTarget), FlowKind.CONDITIONAL, branchTarget, r + " == " + t)
+            0x05 -> ins("bne", "$r, $t, 0x" + hex(branchTarget), FlowKind.CONDITIONAL, branchTarget, r + " != " + t)
+            0x06 -> ins("blez", "$r, 0x" + hex(branchTarget), FlowKind.CONDITIONAL, branchTarget, r + " <= 0")
+            0x07 -> ins("bgtz", "$r, 0x" + hex(branchTarget), FlowKind.CONDITIONAL, branchTarget, r + " > 0")
+            0x08 -> ins("addi", "$t, $r, $simm")
+            0x09 -> ins("addiu", "$t, $r, $simm")
+            0x0A -> ins("slti", "$t, $r, $simm")
+            0x0B -> ins("sltiu", "$t, $r, $simm")
+            0x0C -> ins("andi", "$t, $r, $ui")
+            0x0D -> ins("ori", "$t, $r, $ui")
+            0x0E -> ins("xori", "$t, $r, $ui")
+            0x0F -> ins("lui", "$t, $ui")
+            0x10 -> {
+                val copRs = rs
+                val cop0Names = arrayOf(
+                    "Index", "Random", "EntryLo", "BPC", "Context", "BDA", "PIDMASK", "DCIC",
+                    "BadVaddr", "BDAM", "EntryHi", "BPCM", "Status", "Cause", "EPC", "PRId"
+                )
+                when {
+                    copRs == 0 -> ins("mfc0", t + ", \$" + cop0Names.getOrElse(rd) { "C$rd" })
+                    copRs == 4 -> ins("mtc0", t + ", \$" + cop0Names.getOrElse(rd) { "C$rd" })
+                    copRs == 16 && fn == 0x10 -> ins("rfe")
+                    else -> ins(".word", "0x" + hex(word) + " ; COP0")
+                }
+            }
+            0x11 -> ins(".word", "0x" + hex(word) + " ; COP1 unavailable on retail PS1")
+            0x12 -> decodeCop2(address, offset, word, rs, rt, rd, imm)
+            0x13 -> ins(".word", "0x" + hex(word) + " ; COP3 unavailable")
+            0x20 -> ins("lb", "$t, $mem")
+            0x21 -> ins("lh", "$t, $mem")
+            0x22 -> ins("lwl", "$t, $mem")
+            0x23 -> ins("lw", "$t, $mem")
+            0x24 -> ins("lbu", "$t, $mem")
+            0x25 -> ins("lhu", "$t, $mem")
+            0x26 -> ins("lwr", "$t, $mem")
+            0x28 -> ins("sb", "$t, $mem")
+            0x29 -> ins("sh", "$t, $mem")
+            0x2A -> ins("swl", "$t, $mem")
+            0x2B -> ins("sw", "$t, $mem")
+            0x2E -> ins("swr", "$t, $mem")
+            0x30 -> ins("ll", "$t, $mem")
+            0x31 -> ins("lwc1", "$t, $mem")
+            0x32 -> ins("lwc2", "$t, $mem")
+            0x33 -> ins("lwc3", "$t, $mem")
+            0x38 -> ins("sc", "$t, $mem")
+            0x39 -> ins("swc1", "$t, $mem")
+            0x3A -> ins("swc2", "$t, $mem")
+            0x3B -> ins("swc3", "$t, $mem")
+            else -> ins(".word", "0x" + hex(word))
+        }
+    }
+
+    private fun decodeCop2(
+        address: Long, offset: Int, word: Long, copRs: Int, rt: Int, rd: Int, imm: Int
+    ): Instruction {
+        val controlCommand = (word and (1L shl 25)) != 0L
+        val function = (word and 0x3F).toInt()
+        if (controlCommand) {
+            val name = gteCommands[function] ?: return Instruction(
+                address, offset, word, ".word", "0x" + hex(word) + " ; unknown GTE command"
+            )
+            val sf = (word ushr 19) and 1L
+            val matrix = (word ushr 17) and 3L
+            val vector = (word ushr 15) and 3L
+            val translation = (word ushr 13) and 3L
+            val lm = (word ushr 10) and 1L
+            return Instruction(
+                address, offset, word, name,
+                " ; sf=$sf,m=$matrix,v=$vector,cv=$translation,lm=$lm",
+                rs = copRs, rt = rt, rd = rd, immediate = imm
+            )
+        }
+        return when (copRs) {
+            0 -> Instruction(address, offset, word, "mfc2", "\$" + registerNames[rt] + ", \$" + gteDataRegisters[rd])
+            2 -> Instruction(address, offset, word, "cfc2", "\$" + registerNames[rt] + ", \$" + gteControlRegisters[rd])
+            4 -> Instruction(address, offset, word, "mtc2", "\$" + registerNames[rt] + ", \$" + gteDataRegisters[rd])
+            6 -> Instruction(address, offset, word, "ctc2", "\$" + registerNames[rt] + ", \$" + gteControlRegisters[rd])
+            8 -> {
+                val target = (address + 4L + (imm.toLong() shl 2)) and ADDRESS_MASK
+                val taken = (rt and 1) != 0
+                Instruction(
+                    address, offset, word, if (taken) "bc2t" else "bc2f",
+                    "0x" + hex(target), FlowKind.CONDITIONAL, target,
+                    if (taken) "GTE_FLAG != 0" else "GTE_FLAG == 0",
+                    copRs, rt, rd, imm
+                )
+            }
+            else -> Instruction(address, offset, word, ".word", "0x" + hex(word) + " ; COP2")
+        }
+    }
+
     private fun jsonEscape(value: String): String =
         value.replace("\\", "\\\\").replace("\"", "\\\"")
             .replace("\n", "\\n").replace("\r", "\\r")
