@@ -101,12 +101,13 @@ internal object ConsoleRomAnalyzer {
     private fun findPsyqSignatureRoot(input: File): File {
         var directory: File? = input.absoluteFile.parentFile
         val fallback = File(input.parentFile, "psyq-signatures")
-        while (directory != null) {
-            val direct = File(directory, "psyq-signatures")
+        while (true) {
+            val current = directory ?: break
+            val direct = File(current, "psyq-signatures")
             if (direct.isDirectory) return direct
-            val projectInput = File(directory, "input/psyq-signatures")
+            val projectInput = File(current, "input/psyq-signatures")
             if (projectInput.isDirectory) return projectInput
-            directory = directory.parentFile
+            directory = current.parentFile
         }
         return fallback
     }
