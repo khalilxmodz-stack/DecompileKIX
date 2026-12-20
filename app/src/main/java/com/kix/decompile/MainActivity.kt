@@ -739,9 +739,7 @@ private fun ProjectDetails(
     }
 
     val extension = project.extension.uppercase(Locale.ROOT)
-    val importedInput = remember(project.folderPath) {
-        File(project.folderPath, "input").listFiles()?.firstOrNull { it.isFile }
-    }
+    val importedInput = remember(project.folderPath) { projectInputFile(project) }
     val canDecompile = extension in setOf("APK", "DEX", "AAB", "APKS", "XAPK", "JAR", "ZIP")
     val canAnalyzeIso = extension in setOf("ISO", "IMG", "MDF", "NRG", "CUE") ||
         (extension == "BIN" && importedInput?.let { Iso9660Engine.supports(it) } == true)
