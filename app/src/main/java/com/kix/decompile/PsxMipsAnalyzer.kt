@@ -311,17 +311,22 @@ internal object PsxMipsAnalyzer {
             val rs = ((word ushr 21) and 31).toInt()
             val rt = ((word ushr 16) and 31).toInt()
             val imm = (word and 0xFFFF).toInt().toShort().toInt()
-            if (op == 0x09 && rs == 29 && rt == 29 && imm < 0) {
+            if (op == 0x09 && rs == 29 && rt == 29 &&
+                imm <= -8 && imm >= -0x4000 && (imm and 3) == 0
+            ) {
+                val frameSize = -imm
                 var savesRa = false
+                var savedCalleeRegisters = 0
                 var invalidated = false
-                for (lookAhead in 1..4) {
+                for (lookAhead in 1..6) {
                     val nextWord = readWord(bytes, offset + lookAhead * 4)
                     val nextOp = ((nextWord ushr 26) and 0x3F).toInt()
                     val nextRs = ((nextWord ushr 21) and 31).toInt()
                     val nextRt = ((nextWord ushr 16) and 31).toInt()
-                    if (nextOp == 0x2B && nextRs == 29 && nextRt == 31) {
-                        savesRa = true
-                        break
+                    val storeOffset = (nextWord and 0xFFFF).toInt().toShort().toInt()
+                    if (nextOp == 0x2B && nextRs == 29 && storeOffset >= 0 && storeOffset < frameSize) {
+                        if (nextRt == 31) savesRa = true
+                        if (nextRt in 16..23 || nextRt == 30) savedCalleeRegisters++
                     }
                     if (nextOp in setOf(0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x01)) {
                         invalidated = true
@@ -329,10 +334,15 @@ internal object PsxMipsAnalyzer {
                     }
                 }
                 val address = (loadAddress + offset.toLong()) and ADDRESS_MASK
+                // A stack allocation alone is common in data. Require an RA save
+                // inside the allocated frame before accepting this heuristic root.
                 if (savesRa && !invalidated && address !in reachedStarts && address !in psyqFunctionNames) {
-                    if (addFunction(address, "Unreferenced stack-frame prologue candidate")) {
-                        prologueCandidates++
+                    val root = if (savedCalleeRegisters > 0) {
+                        "Unreferenced prologue heuristic (RA + callee-saved register)"
+                    } else {
+                        "Unreferenced prologue heuristic (RA save only; verify boundary)"
                     }
+                    if (addFunction(address, root)) prologueCandidates++
                 }
             }
             offset += 4
@@ -451,7 +461,12 @@ internal object PsxMipsAnalyzer {
         cache: Map<Long, Instruction>
     ) {
         val reachable = HashSet<Long>()
-        functions.values.forEach { work -> reachable.addAll(work.instructions.keys) }
+        val flowTargets = HashSet<Long>()
+        functions.values.forEach { work ->
+            reachable.addAll(work.instructions.keys)
+            flowTargets.addAll(work.blocks)
+            work.instructions.values.mapNotNullTo(flowTargets) { it.target }
+        }
         file.bufferedWriter(Charsets.UTF_8).use { out ->
             out.appendLine("; DecompileKIX · PS1 MIPS R3000A / MIPS-I")
             out.appendLine("; Fixed-width 4-byte words; little-endian")
@@ -468,6 +483,9 @@ internal object PsxMipsAnalyzer {
                 } else if (functionNames.containsKey(address)) {
                     out.newLine()
                     out.appendLine(functionNames[address] + ":")
+                } else if (address in flowTargets) {
+                    out.newLine()
+                    out.appendLine("loc_" + hex(address) + ":")
                 }
                 val raw = (0 until 4).joinToString(" ") {
                     hex(bytes[offset + it].toLong() and 0xFF, 2)
@@ -517,7 +535,12 @@ internal object PsxMipsAnalyzer {
                 val name = names[function.address] ?: ("sub_" + hex(function.address))
                 asm.newLine()
                 asm.appendLine("; ===== " + name + " @ 0x" + hex(function.address) + " [" + sourceRole + "] =====")
+                val branchTargets = function.blocks.toSet() +
+                    function.instructions.values.mapNotNull { it.target }
                 function.instructions.values.sortedBy { it.address }.forEach { instruction ->
+                    if (instruction.address in branchTargets && instruction.address != function.address) {
+                        asm.appendLine("loc_" + hex(instruction.address) + ":")
+                    }
                     asm.append("0x").append(hex(instruction.address)).append("  ")
                         .append(hex(instruction.word, 8)).append("  ")
                         .append(instruction.mnemonic.padEnd(10))
@@ -527,22 +550,38 @@ internal object PsxMipsAnalyzer {
             }
         }
 
-        File(output, "psx-pseudocode.h").writeText(
-            "#ifndef DECOMPILEKIX_PSX_PSEUDOCODE_H\n" +
-                "#define DECOMPILEKIX_PSX_PSEUDOCODE_H\n" +
-                "#include <stdint.h>\n" +
-                "typedef struct { uint32_t r[32], hi, lo, pc; } psx_cpu_t;\n" +
-                "extern uint8_t psx_load8(psx_cpu_t *, uint32_t);\n" +
-                "extern uint16_t psx_load16(psx_cpu_t *, uint32_t);\n" +
-                "extern uint32_t psx_load32(psx_cpu_t *, uint32_t);\n" +
-                "extern void psx_store8(psx_cpu_t *, uint32_t, uint8_t);\n" +
-                "extern void psx_store16(psx_cpu_t *, uint32_t, uint16_t);\n" +
-                "extern void psx_store32(psx_cpu_t *, uint32_t, uint32_t);\n" +
-                "extern void psx_execute_gte(psx_cpu_t *, uint32_t);\n" +
-                "extern void psx_execute_cop0(psx_cpu_t *, uint32_t);\n" +
-                "#endif\n",
-            Charsets.UTF_8
-        )
+        val header = buildString {
+            appendLine("#ifndef DECOMPILEKIX_PSX_PSEUDOCODE_H")
+            appendLine("#define DECOMPILEKIX_PSX_PSEUDOCODE_H")
+            appendLine("#include <stdint.h>")
+            appendLine("typedef struct { uint32_t r[32], hi, lo, pc, gte_data[32], gte_control[32]; } psx_cpu_t;")
+            appendLine("static inline uint32_t psx_reg(const psx_cpu_t *cpu, unsigned i) { return i == 0 ? 0u : cpu->r[i & 31u]; }")
+            appendLine("static inline void psx_set_reg(psx_cpu_t *cpu, unsigned i, uint32_t v) { if (i != 0) cpu->r[i & 31u] = v; }")
+            appendLine("extern uint8_t psx_load8(psx_cpu_t *, uint32_t);")
+            appendLine("extern uint16_t psx_load16(psx_cpu_t *, uint32_t);")
+            appendLine("extern uint32_t psx_load32(psx_cpu_t *, uint32_t);")
+            appendLine("extern void psx_store8(psx_cpu_t *, uint32_t, uint8_t);")
+            appendLine("extern void psx_store16(psx_cpu_t *, uint32_t, uint16_t);")
+            appendLine("extern void psx_store32(psx_cpu_t *, uint32_t, uint32_t);")
+            appendLine("extern uint32_t psx_add_signed(psx_cpu_t *, uint32_t, uint32_t);")
+            appendLine("extern uint32_t psx_sub_signed(psx_cpu_t *, uint32_t, uint32_t);")
+            appendLine("extern void psx_execute_gte(psx_cpu_t *, uint32_t);")
+            appendLine("extern int psx_gte_condition(psx_cpu_t *, int);")
+            appendLine("extern void psx_execute_cop0(psx_cpu_t *, uint32_t);")
+            appendLine("extern void psx_execute_memory_instruction(psx_cpu_t *, uint32_t);")
+            appendLine("extern void psx_execute_multdiv(psx_cpu_t *, uint32_t);")
+            appendLine("extern void psx_execute_instruction(psx_cpu_t *, uint32_t);")
+            appendLine("extern void psx_call_external(psx_cpu_t *, uint32_t);")
+            appendLine("extern void psx_call_indirect(psx_cpu_t *, uint32_t);")
+            appendLine("extern void psx_jump_register(psx_cpu_t *, uint32_t);")
+            appendLine("extern void psx_jump_absolute(psx_cpu_t *, uint32_t);")
+            appendLine("extern void psx_branch_external(psx_cpu_t *, uint32_t);")
+            functions.keys.sorted().forEach { address ->
+                appendLine("void psx_fn_" + hex(address) + "(psx_cpu_t *cpu);")
+            }
+            appendLine("#endif")
+        }
+        File(output, "psx-pseudocode.h").writeText(header, Charsets.UTF_8)
 
         File(output, "psx-pseudocode.c").bufferedWriter(Charsets.UTF_8).use { c ->
             c.appendLine("/* DecompileKIX · PS1 R3000A instruction-level pseudo-C. */")
@@ -561,7 +600,12 @@ internal object PsxMipsAnalyzer {
                 .replace(Regex("[^a-z0-9_]+"), "_").take(70)
             File(root, safe + "_" + hex(function.address) + ".asm").bufferedWriter(Charsets.UTF_8).use { out ->
                 out.appendLine("; " + name + " @ 0x" + hex(function.address) + " [" + sourceRole + "]")
+                val branchTargets = function.blocks.toSet() +
+                    function.instructions.values.mapNotNull { it.target }
                 function.instructions.values.sortedBy { it.address }.forEach { instruction ->
+                    if (instruction.address in branchTargets && instruction.address != function.address) {
+                        out.appendLine("loc_" + hex(instruction.address) + ":")
+                    }
                     out.append("0x").append(hex(instruction.address)).append("  ")
                         .append(hex(instruction.word, 8)).append("  ")
                         .append(instruction.mnemonic.padEnd(10))
@@ -603,46 +647,77 @@ internal object PsxMipsAnalyzer {
                 val delayAddress = (instruction.address + 4L) and ADDRESS_MASK
                 val delay = byAddress[delayAddress]
                 if (delay != null && emitted.add(delayAddress)) {
-                    out.append("    /* delay slot at 0x").append(hex(delayAddress)).appendLine(" */")
+                    out.append("    /* R3000 delay slot: 0x").append(hex(delayAddress)).appendLine(" */")
                     out.append("    ").append(renderBasicOperation(delay)).appendLine()
                 }
+                val fallthrough = (instruction.address + 8L) and ADDRESS_MASK
                 when (instruction.flow) {
                     FlowKind.CONDITIONAL -> {
-                        val condition = (instruction.branchCondition ?: "0")
-                            .replace(Regex("\\$([a-zA-Z0-9]+)")) { match ->
-                                val register = match.groupValues[1].lowercase(Locale.ROOT)
-                                val registerIndex = registerNames.indexOf(register).coerceAtLeast(0)
-                                "cpu->r[" + registerIndex + "]"
-                            }
+                        val condition = renderBranchCondition(instruction)
+                        out.append("    if (").append(condition).appendLine(") {")
                         val target = instruction.target
-                        val targetLabel = if (target != null && byAddress.containsKey(target)) "L_" + hex(target) else "psx_external_branch"
-                        val fallthrough = "L_" + hex((instruction.address + 8L) and ADDRESS_MASK)
-                        out.append("    if (").append(condition).append(") goto ").append(targetLabel)
-                            .append("; else goto ").append(fallthrough).appendLine(";")
+                        if (target != null && byAddress.containsKey(target)) {
+                            out.append("        goto L_").append(hex(target)).appendLine(";")
+                        } else if (target != null) {
+                            out.append("        psx_branch_external(cpu, UINT32_C(0x")
+                                .append(hex(target)).appendLine("));")
+                            out.appendLine("        return;")
+                        } else {
+                            out.appendLine("        return; /* unresolved branch target */")
+                        }
+                        out.appendLine("    }")
+                        if (byAddress.containsKey(fallthrough)) {
+                            out.append("    goto L_").append(hex(fallthrough)).appendLine(";")
+                        } else {
+                            out.appendLine("    return; /* fall-through leaves this recovered function */")
+                        }
                     }
                     FlowKind.CALL -> {
                         val target = instruction.target
                         if (target != null && names.containsKey(target)) {
                             out.append("    psx_fn_").append(hex(target)).appendLine("(cpu);")
+                        } else if (target != null) {
+                            out.append("    psx_call_external(cpu, UINT32_C(0x")
+                                .append(hex(target)).appendLine("));")
                         } else {
-                            out.append("    /* external JAL target 0x").append(hex(target ?: 0)).appendLine(" */")
+                            out.appendLine("    /* unresolved direct call target */")
                         }
-                        out.append("    goto L_").append(hex((instruction.address + 8L) and ADDRESS_MASK)).appendLine(";")
+                        if (byAddress.containsKey(fallthrough)) {
+                            out.append("    goto L_").append(hex(fallthrough)).appendLine(";")
+                        } else {
+                            out.appendLine("    return; /* continuation not recovered */")
+                        }
                     }
                     FlowKind.JUMP -> {
                         val target = instruction.target
                         if (target != null && byAddress.containsKey(target)) {
                             out.append("    goto L_").append(hex(target)).appendLine(";")
-                        } else {
-                            out.append("    /* jump outside this function to 0x").append(hex(target ?: 0)).appendLine(" */")
+                        } else if (target != null) {
+                            out.append("    psx_jump_absolute(cpu, UINT32_C(0x")
+                                .append(hex(target)).appendLine("));")
                             out.appendLine("    return;")
+                        } else {
+                            out.appendLine("    return; /* unresolved jump target */")
                         }
                     }
                     FlowKind.RETURN -> out.appendLine("    return;")
-                    FlowKind.INDIRECT_JUMP -> out.appendLine("    return; /* unresolved jr register after delay slot */")
+                    FlowKind.INDIRECT_JUMP -> {
+                        val rs = instruction.rs
+                        if (rs == 31) out.appendLine("    return; /* jr $ra */")
+                        else {
+                            out.append("    psx_jump_register(cpu, psx_reg(cpu, ").append(rs).appendLine("));")
+                            out.appendLine("    return; /* dynamic jump target */")
+                        }
+                    }
                     FlowKind.INDIRECT_CALL -> {
-                        out.appendLine("    /* jalr: dynamic target; link register is set by the runtime */")
-                        out.append("    goto L_").append(hex((instruction.address + 8L) and ADDRESS_MASK)).appendLine(";")
+                        out.append("    psx_set_reg(cpu, ").append(instruction.rd)
+                            .append(", (uint32_t)0x").append(hex(fallthrough)).appendLine(");")
+                        out.append("    psx_call_indirect(cpu, psx_reg(cpu, ").append(instruction.rs).appendLine("));")
+                        if (byAddress.containsKey(fallthrough)) {
+                            out.append("    goto L_").append(hex(fallthrough)).appendLine(";")
+                        } else {
+                            out.appendLine("    return; /* indirect-call continuation not recovered */")
+                        }
                     }
                     FlowKind.NONE -> Unit
                 }
@@ -659,42 +734,86 @@ internal object PsxMipsAnalyzer {
         return out.toString()
     }
 
+    private fun renderBranchCondition(instruction: Instruction): String {
+        val rs = "psx_reg(cpu, " + instruction.rs + ")"
+        val rt = "psx_reg(cpu, " + instruction.rt + ")"
+        return when (instruction.mnemonic) {
+            "beq" -> rs + " == " + rt
+            "bne" -> rs + " != " + rt
+            "blez" -> "((int32_t)" + rs + " <= 0)"
+            "bgtz" -> "((int32_t)" + rs + " > 0)"
+            "bltz", "bltzal" -> "((int32_t)" + rs + " < 0)"
+            "bgez", "bgezal" -> "((int32_t)" + rs + " >= 0)"
+            "bc2t" -> "psx_gte_condition(cpu, 1)"
+            "bc2f" -> "psx_gte_condition(cpu, 0)"
+            else -> "0 /* unsupported branch predicate */"
+        }
+    }
+
     private fun renderBasicOperation(instruction: Instruction): String {
         val m = instruction.mnemonic
         val word = instruction.word
-        val rs = ((word ushr 21) and 31).toInt()
-        val rt = ((word ushr 16) and 31).toInt()
-        val rd = ((word ushr 11) and 31).toInt()
+        val rs = instruction.rs
+        val rt = instruction.rt
+        val rd = instruction.rd
         val sh = ((word ushr 6) and 31).toInt()
-        val imm = (word and 0xFFFF).toInt().toShort().toInt()
-        fun r(index: Int) = "cpu->r[" + index + "]"
-        val address = r(rs) + " + (int32_t)" + imm
+        val imm = instruction.immediate
+        fun r(index: Int) = "psx_reg(cpu, " + index + ")"
+        fun set(index: Int, expression: String) =
+            "psx_set_reg(cpu, " + index + ", (uint32_t)(" + expression + "));"
+        val address = "(" + r(rs) + " + (uint32_t)(int32_t)" + imm + ")"
+        val raw = "UINT32_C(0x" + hex(word) + ")"
         return when (m) {
             "nop" -> "/* nop */"
-            "add", "addu" -> r(rd) + " = " + r(rs) + " + " + r(rt) + ";"
-            "sub", "subu" -> r(rd) + " = " + r(rs) + " - " + r(rt) + ";"
-            "and" -> r(rd) + " = " + r(rs) + " & " + r(rt) + ";"
-            "or" -> r(rd) + " = " + r(rs) + " | " + r(rt) + ";"
-            "xor" -> r(rd) + " = " + r(rs) + " ^ " + r(rt) + ";"
-            "nor" -> r(rd) + " = ~(" + r(rs) + " | " + r(rt) + ");"
-            "slt" -> r(rd) + " = ((int32_t)" + r(rs) + " < (int32_t)" + r(rt) + ");"
-            "sltu" -> r(rd) + " = (" + r(rs) + " < " + r(rt) + ");"
-            "addi", "addiu" -> r(rt) + " = " + r(rs) + " + (int32_t)" + imm + ";"
-            "andi" -> r(rt) + " = " + r(rs) + " & 0x" + hex(word and 0xFFFF, 4) + ";"
-            "ori" -> r(rt) + " = " + r(rs) + " | 0x" + hex(word and 0xFFFF, 4) + ";"
-            "xori" -> r(rt) + " = " + r(rs) + " ^ 0x" + hex(word and 0xFFFF, 4) + ";"
-            "lui" -> r(rt) + " = 0x" + hex((word and 0xFFFF) shl 16, 8) + ";"
-            "sll", "srl", "sra" -> r(rd) + " = " + r(rt) + (if (m == "sll") " << " else " >> ") + sh + ";"
-            "lb", "lbu" -> r(rt) + " = psx_load8(cpu, " + address + ");"
-            "lh", "lhu" -> r(rt) + " = psx_load16(cpu, " + address + ");"
-            "lw" -> r(rt) + " = psx_load32(cpu, " + address + ");"
+            "add" -> set(rd, "psx_add_signed(cpu, " + r(rs) + ", " + r(rt) + ")")
+            "addu" -> set(rd, r(rs) + " + " + r(rt))
+            "sub" -> set(rd, "psx_sub_signed(cpu, " + r(rs) + ", " + r(rt) + ")")
+            "subu" -> set(rd, r(rs) + " - " + r(rt))
+            "and" -> set(rd, r(rs) + " & " + r(rt))
+            "or" -> set(rd, r(rs) + " | " + r(rt))
+            "xor" -> set(rd, r(rs) + " ^ " + r(rt))
+            "nor" -> set(rd, "~(" + r(rs) + " | " + r(rt) + ")")
+            "slt" -> set(rd, "((int32_t)" + r(rs) + " < (int32_t)" + r(rt) + ")")
+            "sltu" -> set(rd, "(" + r(rs) + " < " + r(rt) + ")")
+            "addi" -> set(rt, "psx_add_signed(cpu, " + r(rs) + ", (uint32_t)(int32_t)" + imm + ")")
+            "addiu" -> set(rt, r(rs) + " + (uint32_t)(int32_t)" + imm)
+            "slti" -> set(rt, "((int32_t)" + r(rs) + " < " + imm + ")")
+            "sltiu" -> set(rt, "(" + r(rs) + " < (uint32_t)(int32_t)" + imm + ")")
+            "andi" -> set(rt, r(rs) + " & UINT32_C(0x" + hex(word and 0xFFFF, 4) + ")")
+            "ori" -> set(rt, r(rs) + " | UINT32_C(0x" + hex(word and 0xFFFF, 4) + ")")
+            "xori" -> set(rt, r(rs) + " ^ UINT32_C(0x" + hex(word and 0xFFFF, 4) + ")")
+            "lui" -> set(rt, "(uint32_t)(UINT32_C(0x" + hex(word and 0xFFFF, 4) + ") << 16)")
+            "sll" -> set(rd, r(rt) + " << " + sh)
+            "srl" -> set(rd, r(rt) + " >> " + sh)
+            "sra" -> set(rd, "((int32_t)" + r(rt) + " >> " + sh + ")")
+            "sllv" -> set(rd, r(rt) + " << (" + r(rs) + " & 31)")
+            "srlv" -> set(rd, r(rt) + " >> (" + r(rs) + " & 31)")
+            "srav" -> set(rd, "((int32_t)" + r(rt) + " >> (" + r(rs) + " & 31))")
+            "mfhi" -> set(rd, "cpu->hi")
+            "mflo" -> set(rd, "cpu->lo")
+            "mthi" -> "cpu->hi = (uint32_t)" + r(rs) + ";"
+            "mtlo" -> "cpu->lo = (uint32_t)" + r(rs) + ";"
+            "mult", "multu", "div", "divu" -> "psx_execute_multdiv(cpu, " + raw + ");"
+            "lb" -> set(rt, "(uint32_t)(int32_t)(int8_t)psx_load8(cpu, " + address + ")")
+            "lbu" -> set(rt, "psx_load8(cpu, " + address + ")")
+            "lh" -> set(rt, "(uint32_t)(int32_t)(int16_t)psx_load16(cpu, " + address + ")")
+            "lhu" -> set(rt, "psx_load16(cpu, " + address + ")")
+            "lw" -> set(rt, "psx_load32(cpu, " + address + ")")
             "sb" -> "psx_store8(cpu, " + address + ", (uint8_t)" + r(rt) + ");"
             "sh" -> "psx_store16(cpu, " + address + ", (uint16_t)" + r(rt) + ");"
             "sw" -> "psx_store32(cpu, " + address + ", " + r(rt) + ");"
-            "mfc0", "mtc0", "rfe" -> "psx_execute_cop0(cpu, 0x" + hex(word, 8) + ");"
-            "mfc2", "cfc2", "mtc2", "ctc2", "lwc2", "swc2" ->
-                "psx_execute_gte(cpu, 0x" + hex(word, 8) + ");"
-            else -> "/* " + m + " " + instruction.operands + " */"
+            "lwl", "lwr", "swl", "swr", "lwc0", "swc0" ->
+                "psx_execute_memory_instruction(cpu, " + raw + ");"
+            "mfc0", "mtc0", "rfe" -> "psx_execute_cop0(cpu, " + raw + ");"
+            "mfc2", "cfc2", "mtc2", "ctc2", "lwc2", "swc2",
+            "rtps", "nclip", "op", "dpcs", "intpl", "mvmva", "ncds", "cdp",
+            "ncdt", "nccs", "cc", "ncs", "nct", "sqr", "dcpl", "dpct",
+            "avsz3", "avsz4", "gpf", "gpl", "ncct" ->
+                "psx_execute_gte(cpu, " + raw + ");"
+            "syscall", "break", "teq", "tne", "tge", "tgeu", "tlt", "tltu",
+            "teqi", "tnei", "tgei", "tgeiu", "tlti", "tltiu" ->
+                "psx_execute_instruction(cpu, " + raw + ");"
+            else -> "psx_execute_instruction(cpu, " + raw + "); /* " + m + " " + instruction.operands.replace("*/", "") + " */"
         }
     }
 
