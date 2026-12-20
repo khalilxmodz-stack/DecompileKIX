@@ -21,13 +21,22 @@ object Iso9660Engine {
     private data class Layout(
         val sectorSize: Int,
         val userDataOffset: Int,
-        val description: String
+        val description: String,
+        val baseOffset: Long = 0L
     ) {
         fun offset(lba: Long): Long {
             require(lba >= 0 && lba <= Long.MAX_VALUE / sectorSize) { "Invalid ISO logical block address." }
-            return lba * sectorSize + userDataOffset
+            return baseOffset + lba * sectorSize + userDataOffset
         }
     }
+
+    private data class ImageSource(
+        val imageFile: File,
+        val sectorSize: Int? = null,
+        val userDataOffset: Int? = null,
+        val baseOffset: Long = 0L,
+        val description: String = "auto-detected"
+    )
 
     private data class Extent(val lba: Long, val size: Long)
 
@@ -41,16 +50,21 @@ object Iso9660Engine {
     )
 
     fun supports(file: File): Boolean {
-        if (!file.isFile || file.length() < 16L * BLOCK_SIZE + 7L) return false
+        if (!file.isFile) return false
         return runCatching {
-            RandomAccessFile(file, "r").use { detectLayout(it) != null }
+            val source = resolveImageSource(file) ?: return@runCatching false
+            if (source.imageFile.length() < 16L * BLOCK_SIZE + source.baseOffset + 7L) return@runCatching false
+            RandomAccessFile(source.imageFile, "r").use { detectLayout(it, source) != null }
         }.getOrDefault(false)
     }
 
     fun inspectAndExtract(input: File, outputDirectory: File): String {
         require(input.isFile) { "The imported ISO image is missing." }
-        RandomAccessFile(input, "r").use { raf ->
-            val layout = detectLayout(raf) ?: throw IllegalArgumentException(
+        val source = resolveImageSource(input) ?: throw IllegalArgumentException(
+            "CUE sheet has no readable data track. Select a BIN/ISO image with a valid data track."
+        )
+        RandomAccessFile(source.imageFile, "r").use { raf ->
+            val layout = detectLayout(raf, source) ?: throw IllegalArgumentException(
                 "No ISO 9660 CD001 descriptor was found at logical sector 16. The file may not be an ISO image."
             )
             val pvd = findPrimaryDescriptor(raf, layout)
@@ -184,7 +198,7 @@ object Iso9660Engine {
                 }
             }
 
-            val expectedBytes = volumeBlocks * layout.sectorSize.toLong()
+            val expectedBytes = layout.baseOffset + volumeBlocks * layout.sectorSize.toLong()
             val completeness = if (raf.length() >= expectedBytes) {
                 "The image is at least as large as the volume descriptor expects."
             } else {
@@ -195,8 +209,10 @@ object Iso9660Engine {
                 appendLine("DecompileKIX · ISO 9660 ANALYSIS")
                 appendLine("================================")
                 appendLine("Input: ${input.name}")
-                appendLine("Image size: ${input.length()} bytes")
-                appendLine("Sector layout: ${layout.description}")
+                appendLine("Image file: " + source.imageFile.name)
+                appendLine("Image size: " + source.imageFile.length() + " bytes")
+                appendLine("Sector layout: " + layout.description)
+                if (input.extension.equals("cue", true)) appendLine("CUE sheet: " + input.name + " (data track offset applied: " + layout.baseOffset + " bytes)")
                 appendLine("Logical block size: $blockSize bytes")
                 appendLine("Volume ID: ${volumeId.ifBlank { "(unnamed)" }}")
                 appendLine("System ID: ${systemId.ifBlank { "(not set)" }}")
@@ -255,13 +271,18 @@ object Iso9660Engine {
         }
     }
 
-    private fun detectLayout(raf: RandomAccessFile): Layout? {
-        val candidates = listOf(
-            Layout(2048, 0, "2048-byte sectors (plain ISO)"),
-            Layout(2352, 16, "2352-byte raw sectors (Mode 1, 16-byte header)"),
-            Layout(2352, 24, "2352-byte raw sectors (Mode 2 Form 1, 24-byte header)")
-        )
-        for (candidate in candidates) {
+    private fun detectLayout(raf: RandomAccessFile, source: ImageSource? = null): Layout? {
+        val base = source?.baseOffset ?: 0L
+        val forced = if (source?.sectorSize != null && source.userDataOffset != null) {
+            listOf(Layout(source.sectorSize, source.userDataOffset, source.description, base))
+        } else {
+            listOf(
+                Layout(2048, 0, "2048-byte sectors (plain ISO)", base),
+                Layout(2352, 16, "2352-byte raw sectors (Mode 1, 16-byte header)", base),
+                Layout(2352, 24, "2352-byte raw sectors (Mode 2 Form 1, 24-byte header)", base)
+            )
+        }
+        for (candidate in forced) {
             val position = candidate.offset(16)
             if (position + 7 > raf.length()) continue
             val bytes = readAt(raf, position, 7)
@@ -271,6 +292,64 @@ object Iso9660Engine {
                 bytes[4] == '0'.code.toByte() &&
                 bytes[5] == '1'.code.toByte()
             ) return candidate
+        }
+        return null
+    }
+
+    private fun resolveImageSource(input: File): ImageSource? {
+        if (!input.extension.equals("cue", true)) return ImageSource(input)
+        if (!input.isFile) return null
+        val lines = runCatching { input.readLines(Charsets.ISO_8859_1) }.getOrNull() ?: return null
+        var activeFile: File? = null
+        var sectorSize: Int? = null
+        var userDataOffset: Int? = null
+        var trackDescription = "CUE data track"
+
+        for (line in lines) {
+            val fileMatch = Regex("""(?i)^\s*FILE\s+"([^"]+)"\s+\w+\s*$""").matchEntire(line)
+            if (fileMatch != null) {
+                val relative = fileMatch.groupValues[1].replace('\\', File.separatorChar)
+                activeFile = File(input.parentFile, relative).canonicalFile
+                sectorSize = null
+                userDataOffset = null
+                continue
+            }
+            val trackMatch = Regex("""(?i)^\s*TRACK\s+\d+\s+(MODE1/2048|MODE1/2352|MODE2/2352)\s*$""")
+                .matchEntire(line)
+            if (trackMatch != null) {
+                when (trackMatch.groupValues[1].uppercase(Locale.ROOT)) {
+                    "MODE1/2048" -> {
+                        sectorSize = 2048
+                        userDataOffset = 0
+                        trackDescription = "CUE MODE1/2048 data track"
+                    }
+                    "MODE1/2352" -> {
+                        sectorSize = 2352
+                        userDataOffset = 16
+                        trackDescription = "CUE MODE1/2352 data track"
+                    }
+                    "MODE2/2352" -> {
+                        sectorSize = 2352
+                        userDataOffset = 24
+                        trackDescription = "CUE MODE2/2352 Form 1 data track"
+                    }
+                }
+                continue
+            }
+            val indexMatch = Regex("""(?i)^\s*INDEX\s+01\s+(\d+):(\d+):(\d+)\s*$""").matchEntire(line)
+            if (indexMatch != null && activeFile != null &&
+                sectorSize != null && userDataOffset != null
+            ) {
+                val minutes = indexMatch.groupValues[1].toLongOrNull() ?: continue
+                val seconds = indexMatch.groupValues[2].toLongOrNull() ?: continue
+                val frames = indexMatch.groupValues[3].toLongOrNull() ?: continue
+                if (seconds >= 60 || frames >= 75) continue
+                val startFrame = (minutes * 60L + seconds) * 75L + frames
+                val baseOffset = startFrame * sectorSize.toLong()
+                return ImageSource(
+                    activeFile, sectorSize, userDataOffset, baseOffset, trackDescription
+                )
+            }
         }
         return null
     }
