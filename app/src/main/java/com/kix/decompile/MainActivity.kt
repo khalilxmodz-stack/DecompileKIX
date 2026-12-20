@@ -305,7 +305,7 @@ private fun DecompileKixApp(
                                 val ps1DiscMarker = File(outputRoot, "ps1-disc-detected.txt")
                                 val vuMessage = if (isPsxDisc) {
                                     ps1DiscMarker.writeText(
-                                        "PS1 disc detected from extracted PS-X EXE. PS2 VU Micro Mode is disabled for this project.\\n",
+                                        "PS1 disc detected from extracted PS-X EXE. PS2 VU Micro Mode is disabled for this project.\n",
                                         Charsets.UTF_8
                                     )
                                     "PS2 VU Micro Mode skipped: PS-X EXE detected. This project is using the PS1 R3000A analyzer only."
