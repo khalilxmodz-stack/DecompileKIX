@@ -746,7 +746,7 @@ internal object PsxMipsAnalyzer {
                         out.append("    const uint32_t ").append(jumpTarget)
                             .append(" = psx_reg(cpu, ").append(instruction.rs).appendLine(");")
                         emitDelaySlot(instruction)
-                        if (instruction.rs == 31) out.appendLine("    return; /* jr \\$ra */")
+                        if (instruction.rs == 31) out.appendLine("    return; /* jr \$ra */")
                         else {
                             out.append("    psx_jump_register(cpu, ").append(jumpTarget).appendLine(");")
                             out.appendLine("    return; /* dynamic jump target */")
