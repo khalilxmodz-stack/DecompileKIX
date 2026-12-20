@@ -282,21 +282,24 @@ private fun DecompileKixApp(
                                         .filter { it.isFile && ConsoleRomAnalyzer.supports(it) }
                                         .take(16).toList()
                                 } else emptyList()
+                                val mainExecutable = bootExecutable ?: discoveredExecutables.firstOrNull()
                                 val psxExecutables = buildList {
-                                    bootExecutable?.let { add(it) }
+                                    mainExecutable?.let { add(it) }
                                     discoveredExecutables
                                         .filter { candidate ->
-                                            bootExecutable == null ||
-                                                runCatching { candidate.canonicalFile != bootExecutable.canonicalFile }.getOrDefault(true)
+                                            mainExecutable == null ||
+                                                runCatching { candidate.canonicalFile != mainExecutable.canonicalFile }.getOrDefault(true)
                                         }
                                         .take(7)
                                         .forEach { add(it) }
                                 }
                                 val psxMessages = psxExecutables.mapIndexed { index, executable ->
-                                    val isBootExecutable = bootExecutable != null &&
-                                        runCatching { executable.canonicalFile == bootExecutable.canonicalFile }.getOrDefault(false)
-                                    val role = if (isBootExecutable) {
+                                    val isMainExecutable = mainExecutable != null &&
+                                        runCatching { executable.canonicalFile == mainExecutable.canonicalFile }.getOrDefault(false)
+                                    val role = if (isMainExecutable && bootExecutable != null) {
                                         "MAIN_EXECUTABLE / SYSTEM.CNF BOOT"
+                                    } else if (isMainExecutable) {
+                                        "MAIN_EXECUTABLE / FALLBACK DISC EXE (SYSTEM.CNF BOOT NOT FOUND)"
                                     } else {
                                         "DISC_EXECUTABLE / OVERLAY CANDIDATE"
                                     }
