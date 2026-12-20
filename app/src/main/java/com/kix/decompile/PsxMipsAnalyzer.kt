@@ -350,7 +350,7 @@ internal object PsxMipsAnalyzer {
             outputDirectory, functions, functionNames, symbols, callEdges, flowEdges, delaySlots, sourceRole
         )
         writeCallGraph(outputDirectory, functions, functionNames, callEdges)
-        writeOverlayEvents(outputDirectory, bytes, loadAddress, functions, functionNames, callEdges, sourceRole)
+        writeOverlayEvents(outputDirectory, bytes, functions, functionNames, callEdges, sourceRole)
         writePsyqMap(outputDirectory, signatureScan, symbols, functionNames)
         writeControlFlowJson(
             outputDirectory, functions, functionNames, callEdges, flowEdges,
