@@ -6,15 +6,24 @@ import java.util.LinkedHashMap
 import java.util.LinkedHashSet
 import java.util.Locale
 
-/** Reachability-based 6502 analysis; mapper-switched targets stay marked as candidates. */
+/**
+ * Stateful, reachability-based 6502 analysis.
+ *
+ * PRG mapping is resolved from the active mapper registers, never by cloning
+ * every $8000-$BFFF call target into every ROM bank. Unknown mappings remain
+ * unresolved instead of creating false functions.
+ */
 internal object NesControlFlowAnalyzer {
-    private const val BANK_BYTES = 0x4000
+    private const val BANK_16K = 0x4000
+    private const val BANK_8K = 0x2000
     private const val MAX_FUNCTIONS = 6000
-    private const val MAX_INSTRUCTIONS_PER_FUNCTION = 24000
-    private const val MAX_TOTAL_INSTRUCTIONS = 300000
+    private const val MAX_TOTAL_INSTRUCTIONS = 500000
+    private const val MAX_STATES_PER_FUNCTION = 50000
+    private const val MAX_ABSTRACT_RAM_CELLS = 512
 
     data class Location(val bank: Int, val offset: Int, val address: Int) {
         val key: String get() = bank.toString() + ":" + offset.toString() + ":" + address.toString()
+        val fileOffset: Int get() = bank * BANK_16K + offset
     }
 
     data class Instruction(
@@ -28,11 +37,12 @@ internal object NesControlFlowAnalyzer {
         val target: Int?,
         val fallthrough: Int?
     ) {
-        val key: String get() = bank.toString() + ":" + offset.toString()
+        val key: String get() = bank.toString() + ":" + offset.toString() + ":" + address.toString()
     }
 
     data class BlockStart(val bank: Int, val address: Int)
     data class EntryPoint(val name: String, val address: Int, val candidates: List<Location>)
+
     data class FunctionAnalysis(
         val id: String,
         val bank: Int,
@@ -42,6 +52,7 @@ internal object NesControlFlowAnalyzer {
         val blocks: List<BlockStart>,
         val endReasons: List<String>
     )
+
     data class CallEdge(
         val callerId: String,
         val fromBank: Int,
@@ -51,6 +62,7 @@ internal object NesControlFlowAnalyzer {
         val targetBank: Int,
         val mapping: String
     )
+
     data class FlowEdge(
         val functionId: String,
         val fromBank: Int,
@@ -59,268 +71,709 @@ internal object NesControlFlowAnalyzer {
         val toAddress: Int?,
         val kind: String
     )
+
+    data class DataReference(
+        val sourceBank: Int,
+        val sourceAddress: Int,
+        val targetBank: Int,
+        val targetOffset: Int,
+        val targetAddress: Int,
+        val kind: String
+    )
+
+    data class HardwareAccess(
+        val bank: Int,
+        val instructionAddress: Int,
+        val registerAddress: Int,
+        val mnemonic: String,
+        val access: String
+    )
+
+    data class BankSwitchEvent(
+        val bank: Int,
+        val instructionAddress: Int,
+        val registerAddress: Int,
+        val selectedBank: Int?,
+        val value: Int?,
+        val mapper: Int,
+        val description: String
+    )
+
     data class Result(
         val mapper: Int,
-        val fixedBank: Int,
         val scannedBytes: Int,
         val bankCount: Int,
         val entries: List<EntryPoint>,
         val functions: List<FunctionAnalysis>,
         val callEdges: List<CallEdge>,
         val flowEdges: List<FlowEdge>,
+        val dataReferences: List<DataReference>,
+        val hardwareAccesses: List<HardwareAccess>,
+        val bankSwitches: List<BankSwitchEvent>,
         val warnings: List<String>,
         val truncated: Boolean
     )
 
-    private data class Seed(val location: Location, val reasons: MutableList<String>)
+    private data class MapperState(
+        val uxromBank: Int? = 0,
+        val mmc1Control: Int = 0x0C,
+        val mmc1PrgBank: Int = 0,
+        val mmc1Shift: Int? = 0x10,
+        val mmc3Select: Int = 0,
+        val mmc3Registers: List<Int?> = List(8) { 0 },
+        val mmc3PrgMode: Boolean = false,
+        val axromBank: Int? = 0
+    )
+
+    private data class CpuFacts(
+        val a: Int? = null,
+        val x: Int? = null,
+        val y: Int? = null,
+        val ram: Map<Int, Int> = emptyMap(),
+        val pushedBytes: List<Int?> = emptyList()
+    )
+
+    private data class ExecutionState(
+        val location: Location,
+        val mapper: MapperState,
+        val cpu: CpuFacts
+    )
+
+    private data class FunctionTask(val functionId: String, val state: ExecutionState)
+
     private data class Work(
         val id: String,
         val bank: Int,
         val startAddress: Int,
-        val instructions: LinkedHashMap<String, Instruction>,
-        val blocks: LinkedHashMap<String, BlockStart>,
-        val endReasons: LinkedHashSet<String>
+        val instructions: LinkedHashMap<String, Instruction> = LinkedHashMap(),
+        val blocks: LinkedHashMap<String, BlockStart> = LinkedHashMap(),
+        val endReasons: LinkedHashSet<String> = LinkedHashSet(),
+        val roots: LinkedHashSet<String> = LinkedHashSet(),
+        val visited: HashSet<ExecutionState> = HashSet()
     )
 
-    private val branchMnemonics = setOf("BPL", "BMI", "BVC", "BVS", "BCC", "BCS", "BNE", "BEQ")
+    private data class CallSite(
+        val callerId: String,
+        val fromBank: Int,
+        val fromAddress: Int,
+        val calleeId: String,
+        val returnAddress: Int
+    )
 
-    fun analyze(prgBytes: ByteArray, mapper: Int, vectorBytes: ByteArray, truncated: Boolean = false): Result {
+    private data class ReturnEffect(val mapper: MapperState, val cpu: CpuFacts)
+
+    private val branchMnemonics = setOf("BPL", "BMI", "BVC", "BVS", "BCC", "BCS", "BNE", "BEQ")
+    private val storeMnemonics = setOf("STA", "STX", "STY", "SAX", "AHX", "TAS", "SHX", "SHY")
+    private val rmwMnemonics = setOf("INC", "DEC", "ASL", "LSR", "ROL", "ROR", "SLO", "RLA", "SRE", "RRA", "DCP", "ISC")
+
+    fun analyze(
+        prgBytes: ByteArray,
+        mapper: Int,
+        vectorBytes: ByteArray,
+        truncated: Boolean = false
+    ): Result {
         require(prgBytes.isNotEmpty()) { "NES PRG data is empty; control-flow analysis cannot start." }
-        val bankCount = (prgBytes.size + BANK_BYTES - 1) / BANK_BYTES
-        val fixedBank = bankCount - 1
-        val warnings = mutableListOf<String>()
+
+        val bankCount = (prgBytes.size + BANK_16K - 1) / BANK_16K
+        val warnings = LinkedHashSet<String>()
+        val initialMapper = MapperState()
+        val entries = mutableListOf<EntryPoint>()
+        val works = LinkedHashMap<String, Work>()
+        val tasks = ArrayDeque<FunctionTask>()
+        val callEdges = LinkedHashSet<CallEdge>()
+        val flowEdges = LinkedHashSet<FlowEdge>()
+        val dataReferences = LinkedHashSet<DataReference>()
+        val hardwareAccesses = LinkedHashSet<HardwareAccess>()
+        val bankSwitches = LinkedHashSet<BankSwitchEvent>()
+        val callSites = LinkedHashMap<String, MutableList<CallSite>>()
+        val returnEffects = LinkedHashMap<String, MutableSet<ReturnEffect>>()
+        var totalInstructions = 0
+        var globalLimitReached = false
 
         if (truncated) {
-            warnings.add("PRG analysis was limited to the first 16 MiB. The original reset-vector bank may be outside the scanned prefix, so entry-point traversal was skipped.")
+            warnings.add("The PRG was truncated to the first 16 MiB for analysis. Results are partial; the actual final fixed bank may not be present.")
         }
-        if (mapper != 0 && bankCount > 1) {
-            warnings.add("Mapper " + mapper + " can switch PRG banks. The 0x8000-0xBFFF window is explored as candidate bank mappings; runtime mapper-register state is not emulated.")
-        }
-        if (mapper == 0 && bankCount > 2) {
-            warnings.add("Mapper 0 normally has at most 32 KiB PRG. Additional banks are treated conservatively.")
-        }
-
-        fun bankLength(bank: Int): Int {
-            val start = bank * BANK_BYTES
-            return if (bank < 0 || start >= prgBytes.size) 0 else minOf(BANK_BYTES, prgBytes.size - start)
+        when (mapper) {
+            0 -> if (bankCount > 2) warnings.add("Mapper 0 normally maps one or two 16 KiB PRG banks; extra banks were found and handled conservatively.")
+            1 -> warnings.add("MMC1 mapper detected: PRG mode and serial bank-register writes are tracked. CHR banking and PRG-RAM state are not emulated.")
+            2 -> warnings.add("UxROM / Mapper 2 detected: $8000-$BFFF follows the active bank register and $C000-$FFFF remains fixed. Initial switchable bank 0 is an explicit hardware-startup assumption until the first write.")
+            3 -> warnings.add("CNROM / Mapper 3 detected: PRG mapping is treated as NROM; writes affect CHR banks and are not mistaken for PRG bank switches.")
+            4 -> warnings.add("MMC3 / Mapper 4 detected: R6/R7 and PRG mode writes are tracked at 8 KiB granularity. IRQ and CHR registers are outside this pass.")
+            7 -> warnings.add("AxROM / Mapper 7 detected: 32 KiB PRG bank writes are tracked.")
+            else -> warnings.add("Mapper $mapper is not yet modeled. Fixed upper-bank code may be analyzed, but switchable PRG targets are left unresolved rather than duplicated across all banks.")
         }
 
-        fun resolve(addressValue: Int, currentBank: Int): List<Location> {
+        fun physicalLocation(absoluteOffset: Int, address: Int): Location? {
+            if (absoluteOffset < 0 || absoluteOffset >= prgBytes.size) return null
+            return Location(absoluteOffset / BANK_16K, absoluteOffset % BANK_16K, address and 0xFFFF)
+        }
+
+        fun mapAddress(addressValue: Int, state: MapperState): Location? {
             val address = addressValue and 0xFFFF
-            if (address < 0x8000) return emptyList()
-            val choices: List<Pair<Int, Int>> = if (address >= 0xC000) {
-                listOf(fixedBank to (address - 0xC000))
-            } else {
-                val offset = address - 0x8000
-                val candidates = when {
-                    bankCount == 1 -> listOf(0)
-                    mapper == 0 -> listOf(0)
-                    currentBank in 0 until fixedBank -> listOf(currentBank)
-                    else -> (0 until fixedBank).toList().ifEmpty { listOf(fixedBank) }
+            if (address < 0x8000) return null
+            val bank16Count = bankCount.coerceAtLeast(1)
+
+            fun map16(bankValue: Int, cpuAddress: Int): Location? {
+                val bank = Math.floorMod(bankValue, bank16Count)
+                val within = if (cpuAddress >= 0xC000) cpuAddress - 0xC000 else cpuAddress - 0x8000
+                return physicalLocation(bank * BANK_16K + within, cpuAddress)
+            }
+
+            return when (mapper) {
+                0, 3 -> {
+                    if (bank16Count == 1) map16(0, address)
+                    else map16(if (address >= 0xC000) 1 else 0, address)
                 }
-                candidates.map { it to offset }
+                2 -> {
+                    if (address >= 0xC000) map16(bank16Count - 1, address)
+                    else state.uxromBank?.let { map16(it, address) }
+                }
+                1 -> {
+                    val mode = (state.mmc1Control ushr 2) and 3
+                    val selected = state.mmc1PrgBank and 0x0F
+                    when (mode) {
+                        0, 1 -> {
+                            val base = selected and 0x0E
+                            map16(base + if (address >= 0xC000) 1 else 0, address)
+                        }
+                        2 -> map16(if (address >= 0xC000) selected else 0, address)
+                        else -> map16(if (address >= 0xC000) bank16Count - 1 else selected, address)
+                    }
+                }
+                4 -> {
+                    val bank8Count = ((prgBytes.size + BANK_8K - 1) / BANK_8K).coerceAtLeast(1)
+                    val last = bank8Count - 1
+                    val secondLast = (bank8Count - 2).coerceAtLeast(0)
+                    val r6 = state.mmc3Registers[6]
+                    val r7 = state.mmc3Registers[7]
+                    val slot = (address - 0x8000) / BANK_8K
+                    val selected8k = when (slot) {
+                        0 -> if (state.mmc3PrgMode) secondLast else r6
+                        1 -> r7
+                        2 -> if (state.mmc3PrgMode) r6 else secondLast
+                        else -> last
+                    } ?: return null
+                    val absolute = Math.floorMod(selected8k, bank8Count) * BANK_8K + (address and 0x1FFF)
+                    physicalLocation(absolute, address)
+                }
+                7 -> {
+                    val selected = state.axromBank ?: return null
+                    val pairBase = (selected and 7) * 2
+                    map16(pairBase + if (address >= 0xC000) 1 else 0, address)
+                }
+                else -> {
+                    if (address >= 0xC000) map16(bank16Count - 1, address) else null
+                }
             }
-            return choices.distinct().mapNotNull { pair ->
-                val bank = pair.first
-                val offset = pair.second
-                if (bankLength(bank) <= offset) null else Location(bank, offset, address)
+        }
+
+        fun readMemory(addressValue: Int, state: ExecutionState): Int? {
+            val address = addressValue and 0xFFFF
+            if (address < 0x2000) return state.cpu.ram[address and 0x07FF]
+            if (address >= 0x8000) {
+                val mapped = mapAddress(address, state.mapper) ?: return null
+                return prgBytes.getOrNull(mapped.fileOffset)?.toInt()?.and(0xFF)
             }
+            return null
         }
 
         fun functionId(location: Location): String =
             "B" + location.bank.toString().padStart(2, '0') + "_" +
                 Integer.toHexString(location.address).uppercase(Locale.ROOT).padStart(4, '0')
 
-        val entries = mutableListOf<EntryPoint>()
-        val seeds = LinkedHashMap<String, Seed>()
-        val pending = ArrayDeque<String>()
-
-        fun addSeed(location: Location, reason: String) {
+        fun addTask(location: Location, mapperState: MapperState, facts: CpuFacts, reason: String): String {
             val id = functionId(location)
-            val current = seeds[id]
-            if (current == null) {
-                seeds[id] = Seed(location, mutableListOf(reason))
-                pending.addLast(id)
-            } else if (!current.reasons.contains(reason)) {
-                current.reasons.add(reason)
+            val work = works.getOrPut(id) { Work(id, location.bank, location.address) }
+            if (reason !in work.roots) work.roots.add(reason)
+            tasks.addLast(FunctionTask(id, ExecutionState(location, mapperState, facts)))
+            return id
+        }
+
+        fun propagateReturn(site: CallSite, effect: ReturnEffect) {
+            val destination = mapAddress(site.returnAddress, effect.mapper)
+            if (destination == null) {
+                works[site.callerId]?.endReasons?.add(
+                    "Return from " + site.calleeId + " remapped $"
+                        + Integer.toHexString(site.returnAddress).uppercase(Locale.ROOT) +
+                        " to an unresolved PRG bank."
+                )
+                return
+            }
+            flowEdges.add(FlowEdge(site.callerId, site.fromBank, site.fromAddress,
+                destination.bank, destination.address, "CALL_RETURN"))
+            tasks.addLast(FunctionTask(
+                site.callerId,
+                ExecutionState(destination, effect.mapper, effect.cpu)
+            ))
+        }
+
+        fun addReturnEffect(functionId: String, mapperState: MapperState, facts: CpuFacts) {
+            val effect = ReturnEffect(mapperState, facts)
+            val effects = returnEffects.getOrPut(functionId) { LinkedHashSet() }
+            if (effects.add(effect)) {
+                callSites[functionId]?.forEach { site -> propagateReturn(site, effect) }
             }
         }
 
+        fun operandBase(instruction: Instruction): Int? {
+            val lo = instruction.bytes.getOrNull(1) ?: return if (instruction.mode == "imp" || instruction.mode == "acc") null else null
+            val hi = instruction.bytes.getOrElse(2) { 0 }
+            return when (instruction.mode) {
+                "zp", "zpx", "zpy", "indx", "indy" -> lo
+                "abs", "abx", "aby", "ind" -> lo or (hi shl 8)
+                else -> null
+            }
+        }
+
+        fun effectiveAddress(instruction: Instruction, state: ExecutionState): Int? {
+            val lo = instruction.bytes.getOrNull(1) ?: return null
+            val hi = instruction.bytes.getOrElse(2) { 0 }
+            val base = lo or (hi shl 8)
+            return when (instruction.mode) {
+                "zp" -> lo
+                "zpx" -> (lo + (state.cpu.x ?: return null)) and 0xFF
+                "zpy" -> (lo + (state.cpu.y ?: return null)) and 0xFF
+                "abs" -> base
+                "abx" -> (base + (state.cpu.x ?: return null)) and 0xFFFF
+                "aby" -> (base + (state.cpu.y ?: return null)) and 0xFFFF
+                "indx" -> {
+                    val pointer = (lo + (state.cpu.x ?: return null)) and 0xFF
+                    val low = readMemory(pointer, state) ?: return null
+                    val high = readMemory((pointer + 1) and 0xFF, state) ?: return null
+                    low or (high shl 8)
+                }
+                "indy" -> {
+                    val low = readMemory(lo, state) ?: return null
+                    val high = readMemory((lo + 1) and 0xFF, state) ?: return null
+                    ((low or (high shl 8)) + (state.cpu.y ?: return null)) and 0xFFFF
+                }
+                else -> null
+            }
+        }
+
+        fun operandValue(instruction: Instruction, state: ExecutionState): Int? {
+            return when (instruction.mode) {
+                "imm" -> instruction.bytes.getOrNull(1)
+                else -> effectiveAddress(instruction, state)?.let { readMemory(it, state) }
+            }
+        }
+
+        fun storedValue(instruction: Instruction, facts: CpuFacts): Int? = when (instruction.mnemonic) {
+            "STA" -> facts.a
+            "STX" -> facts.x
+            "STY" -> facts.y
+            "SAX" -> if (facts.a != null && facts.x != null) facts.a and facts.x else null
+            else -> null
+        }
+
+        fun updateCpuFacts(instruction: Instruction, state: ExecutionState): CpuFacts {
+            val old = state.cpu
+            var a = old.a
+            var x = old.x
+            var y = old.y
+            var ram = old.ram
+            var stack = old.pushedBytes
+            val value = operandValue(instruction, state)
+
+            when (instruction.mnemonic) {
+                "LDA" -> a = value
+                "LDX" -> x = value
+                "LDY" -> y = value
+                "TAX" -> x = a
+                "TAY" -> y = a
+                "TXA" -> a = x
+                "TYA" -> a = y
+                "TSX" -> x = null // The hardware stack pointer is not part of this abstract stack model.
+                "TXS" -> Unit
+                "INX" -> x = x?.let { (it + 1) and 0xFF }
+                "DEX" -> x = x?.let { (it - 1) and 0xFF }
+                "INY" -> y = y?.let { (it + 1) and 0xFF }
+                "DEY" -> y = y?.let { (it - 1) and 0xFF }
+                "AND" -> if (instruction.mode == "imm") a = if (a != null) a and (value ?: 0) else null
+                "ORA" -> if (instruction.mode == "imm") a = if (a != null) a or (value ?: 0) else null
+                "EOR" -> if (instruction.mode == "imm") a = if (a != null) a xor (value ?: 0) else null
+                "ADC", "SBC", "PLA" -> a = if (instruction.mnemonic == "PLA") stack.lastOrNull() else null
+                "PHA" -> stack = (stack + a).takeLast(16)
+                "PHP" -> stack = (stack + null).takeLast(16)
+                "PLA", "PLP" -> if (stack.isNotEmpty()) stack = stack.dropLast(1)
+            }
+
+            if (instruction.mnemonic in storeMnemonics) {
+                val address = effectiveAddress(instruction, state)
+                val stored = storedValue(instruction, old)
+                if (address != null && address < 0x2000) {
+                    val key = address and 0x07FF
+                    val updated = LinkedHashMap(ram)
+                    if (stored == null) updated.remove(key) else updated[key] = stored and 0xFF
+                    while (updated.size > MAX_ABSTRACT_RAM_CELLS) {
+                        val first = updated.keys.firstOrNull() ?: break
+                        updated.remove(first)
+                    }
+                    ram = updated
+                }
+            }
+            return CpuFacts(a, x, y, ram, stack)
+        }
+
+        fun applyMapperWrite(
+            mapperState: MapperState,
+            address: Int?,
+            value: Int?
+        ): MapperState {
+            if (address == null || address !in 0x8000..0xFFFF) return mapperState
+            return when (mapper) {
+                2 -> mapperState.copy(uxromBank = value?.let { Math.floorMod(it, bankCount.coerceAtLeast(1)) })
+                1 -> {
+                    if (value == null) {
+                        mapperState.copy(mmc1Shift = null)
+                    } else if ((value and 0x80) != 0) {
+                        mapperState.copy(
+                            mmc1Shift = 0x10,
+                            mmc1Control = mapperState.mmc1Control or 0x0C
+                        )
+                    } else {
+                        val shift = mapperState.mmc1Shift ?: return mapperState
+                        val complete = (shift and 1) != 0
+                        val nextShift = (shift ushr 1) or ((value and 1) shl 4)
+                        if (!complete) {
+                            mapperState.copy(mmc1Shift = nextShift)
+                        } else {
+                            val registerValue = nextShift and 0x1F
+                            val updated = when (address and 0xE000) {
+                                0x8000 -> mapperState.copy(mmc1Control = registerValue)
+                                0xE000 -> mapperState.copy(mmc1PrgBank = registerValue and 0x0F)
+                                else -> mapperState // CHR0 / CHR1 are not PRG mapping registers.
+                            }
+                            updated.copy(mmc1Shift = 0x10)
+                        }
+                    }
+                }
+                4 -> {
+                    when {
+                        address in 0x8000..0x9FFF && (address and 1) == 0 ->
+                            mapperState.copy(mmc3Select = value?.and(7) ?: mapperState.mmc3Select,
+                                mmc3PrgMode = value?.let { (it and 0x40) != 0 } ?: mapperState.mmc3PrgMode)
+                        address in 0x8000..0x9FFF && (address and 1) == 1 -> {
+                            if (value == null) mapperState
+                            else {
+                                val updated = mapperState.mmc3Registers.toMutableList()
+                                updated[mapperState.mmc3Select and 7] = value and 0xFF
+                                mapperState.copy(mmc3Registers = updated)
+                            }
+                        }
+                        else -> mapperState
+                    }
+                }
+                7 -> mapperState.copy(axromBank = value?.and(7))
+                else -> mapperState
+            }
+        }
+
+        fun mapperDescription(mapperState: MapperState): Pair<Int?, String> = when (mapper) {
+            2 -> mapperState.uxromBank to ("UxROM selected 16 KiB bank " + (mapperState.uxromBank?.toString() ?: "unknown"))
+            1 -> mapperState.mmc1PrgBank to ("MMC1 PRG bank register " + mapperState.mmc1PrgBank + ", mode " + ((mapperState.mmc1Control ushr 2) and 3))
+            4 -> mapperState.mmc3Registers[6] to ("MMC3 R6=" + (mapperState.mmc3Registers[6]?.toString() ?: "?") +
+                " R7=" + (mapperState.mmc3Registers[7]?.toString() ?: "?") + " mode=" + mapperState.mmc3PrgMode)
+            7 -> mapperState.axromBank to ("AxROM 32 KiB bank " + (mapperState.axromBank?.toString() ?: "unknown"))
+            else -> null to "Mapper $mapper has no PRG bank-write model."
+        }
+
+        fun addDataAndHardwareReference(instruction: Instruction, state: ExecutionState) {
+            val base = operandBase(instruction) ?: return
+            if (base in 0x2000..0x4017) {
+                val access = when {
+                    instruction.mnemonic in storeMnemonics || instruction.mnemonic in rmwMnemonics -> "WRITE"
+                    else -> "READ"
+                }
+                hardwareAccesses.add(HardwareAccess(
+                    instruction.bank, instruction.address, base, instruction.mnemonic, access
+                ))
+            }
+            if (base >= 0x8000 && instruction.mnemonic !in setOf("JMP", "JSR")) {
+                val mapped = mapAddress(base, state.mapper) ?: return
+                val indexed = instruction.mode in setOf("abx", "aby", "indx", "indy")
+                dataReferences.add(DataReference(
+                    instruction.bank, instruction.address, mapped.bank, mapped.offset,
+                    base, if (indexed) "INDEXED ROM DATA / POSSIBLE TABLE" else "ROM DATA REFERENCE"
+                ))
+            }
+        }
+
+        fun pushFlow(functionId: String, from: Location, destination: Location?, kind: String) {
+            flowEdges.add(FlowEdge(
+                functionId, from.bank, from.address,
+                destination?.bank, destination?.address, kind
+            ))
+        }
+
+        fun scheduleAddress(
+            functionId: String,
+            from: Location,
+            address: Int,
+            mapperState: MapperState,
+            facts: CpuFacts,
+            kind: String,
+            block: Boolean
+        ): Boolean {
+            val destination = mapAddress(address, mapperState)
+            if (destination == null) {
+                works[functionId]?.endReasons?.add(
+                    kind + " target 0x" + hex(address, 4) + " is unresolved for mapper " + mapper +
+                        " and the currently known bank registers."
+                )
+                pushFlow(functionId, from, null, kind + "_UNRESOLVED")
+                return false
+            }
+            val work = works[functionId]
+            if (block) work?.blocks?.set(destination.key, BlockStart(destination.bank, destination.address))
+            pushFlow(functionId, from, destination, kind)
+            tasks.addLast(FunctionTask(functionId, ExecutionState(destination, mapperState, facts)))
+            return true
+        }
+
+        // NES vectors are read from the final six PRG bytes, but analyzed only if
+        // their backing bytes are part of the scanned prefix.
         if (vectorBytes.size >= 6 && !truncated) {
-            val vectorValues = listOf(
+            val vectors = listOf(
                 "NMI" to u16(vectorBytes, 0),
                 "RESET" to u16(vectorBytes, 2),
                 "IRQ/BRK" to u16(vectorBytes, 4)
             )
-            for ((name, address) in vectorValues) {
-                val candidates = if (address in 0x8000..0xFFFE) resolve(address, fixedBank) else emptyList()
-                entries.add(EntryPoint(name, address, candidates))
-                if (candidates.isEmpty()) {
-                    warnings.add(name + " vector 0x" + hex(address, 4) + " is not mapped to scanned PRG data.")
+            for ((name, address) in vectors) {
+                val location = if (address in 0x8000..0xFFFE) mapAddress(address, initialMapper) else null
+                entries.add(EntryPoint(name, address, listOfNotNull(location)))
+                if (location == null) {
+                    warnings.add(name + " vector 0x" + hex(address, 4) + " could not be mapped to the scanned PRG.")
                 } else {
-                    if (candidates.size > 1) warnings.add(name + " vector maps to multiple possible PRG banks.")
-                    candidates.forEach { addSeed(it, "vector " + name) }
+                    addTask(location, initialMapper, CpuFacts(), "vector " + name)
                 }
             }
-        } else if (!truncated) {
-            warnings.add("The six-byte NES interrupt vector table was unavailable.")
+        } else {
+            warnings.add("Interrupt vectors were not traversed because the PRG image was truncated or the six-byte vector table was unavailable.")
         }
 
-        val workResults = LinkedHashMap<String, Work>()
-        val callEdges = LinkedHashSet<CallEdge>()
-        val flowEdges = LinkedHashSet<FlowEdge>()
-        var totalInstructions = 0
-        var reachedLimit = false
-
-        while (pending.isNotEmpty() && workResults.size < MAX_FUNCTIONS && !reachedLimit) {
-            val id = pending.removeFirst()
-            if (workResults.containsKey(id)) continue
-            val seed = seeds[id] ?: continue
-            val work = Work(id, seed.location.bank, seed.location.address, LinkedHashMap(), LinkedHashMap(), LinkedHashSet())
-            val states = ArrayDeque<Location>()
-            val visited = HashSet<String>()
-            states.add(seed.location)
-            work.blocks[seed.location.key] = BlockStart(seed.location.bank, seed.location.address)
-
-            while (states.isNotEmpty()) {
-                if (work.instructions.size >= MAX_INSTRUCTIONS_PER_FUNCTION || totalInstructions >= MAX_TOTAL_INSTRUCTIONS) {
-                    work.endReasons.add("Analysis limit reached; remaining paths were not expanded.")
-                    reachedLimit = totalInstructions >= MAX_TOTAL_INSTRUCTIONS
-                    break
-                }
-
-                val location = states.removeFirst()
-                if (!visited.add(location.key)) continue
-                val fileOffset = location.bank * BANK_BYTES + location.offset
-                if (fileOffset < 0 || fileOffset >= prgBytes.size) {
-                    work.endReasons.add("Execution reached an unmapped PRG address.")
-                    continue
-                }
-
-                val opcode = prgBytes[fileOffset].toInt() and 0xFF
-                val mnemonic = ConsoleRomAnalyzer.opcodeName(opcode)
-                val mode = ConsoleRomAnalyzer.opcodeMode(opcode)
-                val length = ConsoleRomAnalyzer.instructionLength(mode)
-                if (location.offset + length > bankLength(location.bank)) {
-                    work.endReasons.add("Instruction bytes stop at the end of a PRG bank.")
-                    continue
-                }
-
-                val rawBytes = (0 until length).map { prgBytes[fileOffset + it].toInt() and 0xFF }
-                val lo = rawBytes.getOrElse(1) { 0 }
-                val hi = rawBytes.getOrElse(2) { 0 }
-                val fallthrough = (location.address + length) and 0xFFFF
-                val target = when (mode) {
-                    "rel" -> {
-                        val displacement = if ((lo and 0x80) != 0) lo - 0x100 else lo
-                        (fallthrough + displacement) and 0xFFFF
-                    }
-                    "abs", "abx", "aby", "ind" -> lo or (hi shl 8)
-                    else -> null
-                }
-                val instruction = Instruction(
-                    location.bank, location.offset, location.address, rawBytes, mnemonic, mode,
-                    ConsoleRomAnalyzer.formatOperand(mode, lo, hi, location.address), target, fallthrough
-                )
-                work.instructions[instruction.key] = instruction
-                totalInstructions++
-
-                fun enqueueAddress(address: Int, preferredBank: Int, block: Boolean) {
-                    val locations = resolve(address, preferredBank)
-                    if (locations.isEmpty()) work.endReasons.add("A control-flow target is outside the mapped PRG range.")
-                    if (locations.size > 1) warnings.add("Ambiguous bank mapping at CPU address 0x" + hex(address, 4) + " from " + id + ".")
-                    locations.forEach { next ->
-                        if (block) work.blocks[next.key] = BlockStart(next.bank, next.address)
-                        states.addLast(next)
-                    }
-                }
-
-                when {
-                    mnemonic == "RTS" -> work.endReasons.add("RTS return")
-                    mnemonic == "RTI" -> work.endReasons.add("RTI interrupt return")
-                    mnemonic == "BRK" -> work.endReasons.add("BRK interrupt")
-                    mnemonic == "KIL" -> work.endReasons.add("KIL / CPU halt")
-                    mnemonic == "JMP" && mode == "ind" -> {
-                        work.endReasons.add("Indirect JMP; destination depends on runtime memory and was not guessed.")
-                    }
-                    mnemonic == "JMP" -> {
-                        val destinations = target?.let { resolve(it, location.bank) } ?: emptyList()
-                        if (destinations.isEmpty()) {
-                            work.endReasons.add("JMP target is not mapped to scanned PRG.")
-                        } else {
-                            if (destinations.size > 1) warnings.add("JMP at 0x" + hex(location.address, 4) + " has ambiguous bank candidates.")
-                            destinations.forEach { destination ->
-                                flowEdges.add(FlowEdge(id, location.bank, location.address, destination.bank, destination.address, "JUMP"))
-                                work.blocks[destination.key] = BlockStart(destination.bank, destination.address)
-                                states.addLast(destination)
-                            }
-                        }
-                    }
-                    mnemonic == "JSR" -> {
-                        val destinations = target?.let { resolve(it, location.bank) } ?: emptyList()
-                        if (destinations.isEmpty()) {
-                            work.endReasons.add("JSR target is not mapped to scanned PRG.")
-                        } else {
-                            val mapping = if (destinations.size > 1) "ambiguous switched-bank candidates" else "resolved in scanned bank"
-                            destinations.forEach { destination ->
-                                val calleeId = functionId(destination)
-                                addSeed(destination, "JSR from " + id + " at 0x" + hex(location.address, 4))
-                                callEdges.add(CallEdge(id, location.bank, location.address, calleeId, target ?: destination.address, destination.bank, mapping))
-                                flowEdges.add(FlowEdge(id, location.bank, location.address, destination.bank, destination.address, "CALL"))
-                            }
-                        }
-                        enqueueAddress(fallthrough, location.bank, true)
-                    }
-                    mnemonic in branchMnemonics -> {
-                        target?.let { enqueueAddress(it, location.bank, true) }
-                        enqueueAddress(fallthrough, location.bank, true)
-                        target?.let { branchTarget ->
-                            resolve(branchTarget, location.bank).forEach { destination ->
-                                flowEdges.add(FlowEdge(id, location.bank, location.address, destination.bank, destination.address, "BRANCH_TAKEN"))
-                            }
-                        }
-                        resolve(fallthrough, location.bank).forEach { destination ->
-                            flowEdges.add(FlowEdge(id, location.bank, location.address, destination.bank, destination.address, "BRANCH_NOT_TAKEN"))
-                        }
-                    }
-                    else -> enqueueAddress(fallthrough, location.bank, false)
-                }
+        while (tasks.isNotEmpty() && !globalLimitReached) {
+            val task = tasks.removeFirst()
+            val work = works[task.functionId] ?: continue
+            if (!work.visited.add(task.state)) continue
+            if (work.visited.size > MAX_STATES_PER_FUNCTION) {
+                work.endReasons.add("Per-function abstract-state limit reached; remaining state variants were omitted.")
+                continue
             }
-            workResults[id] = work
+            if (totalInstructions >= MAX_TOTAL_INSTRUCTIONS) {
+                globalLimitReached = true
+                break
+            }
+
+            val state = task.state
+            val location = state.location
+            val fileOffset = location.fileOffset
+            if (fileOffset !in prgBytes.indices) {
+                work.endReasons.add("Execution reached a physical PRG offset outside the scanned image.")
+                continue
+            }
+
+            val opcode = prgBytes[fileOffset].toInt() and 0xFF
+            val mnemonic = ConsoleRomAnalyzer.opcodeName(opcode)
+            val mode = ConsoleRomAnalyzer.opcodeMode(opcode)
+            val length = ConsoleRomAnalyzer.instructionLength(mode)
+            if (location.offset + length > minOf(BANK_16K, prgBytes.size - location.bank * BANK_16K)) {
+                work.endReasons.add("Instruction bytes cross the end of a physical 16 KiB PRG bank.")
+                continue
+            }
+
+            val rawBytes = (0 until length).map { prgBytes[fileOffset + it].toInt() and 0xFF }
+            val lo = rawBytes.getOrElse(1) { 0 }
+            val hi = rawBytes.getOrElse(2) { 0 }
+            val fallthrough = (location.address + length) and 0xFFFF
+            val target = when (mode) {
+                "rel" -> {
+                    val displacement = if ((lo and 0x80) != 0) lo - 0x100 else lo
+                    (fallthrough + displacement) and 0xFFFF
+                }
+                "abs", "abx", "aby", "ind" -> lo or (hi shl 8)
+                else -> null
+            }
+            val instruction = Instruction(
+                location.bank, location.offset, location.address, rawBytes, mnemonic, mode,
+                ConsoleRomAnalyzer.formatOperand(mode, lo, hi, location.address), target, fallthrough
+            )
+            work.instructions[instruction.key] = instruction
+            totalInstructions++
+            addDataAndHardwareReference(instruction, state)
+
+            val writeAddress = if (mnemonic in storeMnemonics || mnemonic in rmwMnemonics) {
+                effectiveAddress(instruction, state)
+            } else null
+            val writeValue = if (mnemonic in storeMnemonics) storedValue(instruction, state.cpu) else null
+            var nextCpu = updateCpuFacts(instruction, state)
+            var nextMapper = state.mapper
+            if (writeAddress != null && writeAddress in 0x8000..0xFFFF) {
+                nextMapper = applyMapperWrite(state.mapper, writeAddress, writeValue)
+                if (nextMapper != state.mapper) {
+                    val (selected, description) = mapperDescription(nextMapper)
+                    bankSwitches.add(BankSwitchEvent(
+                        location.bank, location.address, writeAddress, selected, writeValue, mapper, description
+                    ))
+                }
+            } else if (writeAddress == null &&
+                mnemonic in storeMnemonics &&
+                mode in setOf("abx", "aby") &&
+                (operandBase(instruction) ?: 0) >= 0x8000 &&
+                mapper in setOf(1, 2, 4, 7)
+            ) {
+                // The effective register address is still within the mapper's
+                // register window, but X/Y is unknown; do not retain a stale bank.
+                nextMapper = when (mapper) {
+                    2 -> state.mapper.copy(uxromBank = null)
+                    7 -> state.mapper.copy(axromBank = null)
+                    1 -> state.mapper.copy(mmc1Shift = null)
+                    4 -> state.mapper
+                    else -> state.mapper
+                }
+                warnings.add("Mapper write at 0x" + hex(location.address, 4) + " has an unknown indexed address/value; following PRG bank state is conservative.")
+            }
+
+            fun enqueueFallthrough(kind: String = "FALLTHROUGH", block: Boolean = false) {
+                scheduleAddress(task.functionId, location, fallthrough, nextMapper, nextCpu, kind, block)
+            }
+
+            when {
+                mnemonic == "RTS" -> {
+                    val pushed = nextCpu.pushedBytes
+                    val low = pushed.lastOrNull()
+                    val high = pushed.getOrNull(pushed.size - 2)
+                    val computedTarget = if (low != null && high != null) {
+                        ((high shl 8) or low) + 1
+                    } else null
+                    val computedLocation = computedTarget?.takeIf { it in 0x8000..0xFFFF }?.let {
+                        mapAddress(it, nextMapper)
+                    }
+                    if (computedLocation != null) {
+                        work.blocks[computedLocation.key] = BlockStart(computedLocation.bank, computedLocation.address)
+                        flowEdges.add(FlowEdge(task.functionId, location.bank, location.address,
+                            computedLocation.bank, computedLocation.address, "RTS_COMPUTED_JUMP"))
+                        tasks.addLast(FunctionTask(task.functionId,
+                            ExecutionState(computedLocation, nextMapper,
+                                nextCpu.copy(pushedBytes = pushed.dropLast(2)))))
+                        work.endReasons.add("RTS computed jump recovered from two known stack bytes (common RTS trampoline pattern).")
+                    } else {
+                        work.endReasons.add("RTS return")
+                        addReturnEffect(task.functionId, nextMapper, nextCpu)
+                    }
+                }
+                mnemonic == "RTI" -> work.endReasons.add("RTI interrupt return")
+                mnemonic == "BRK" -> work.endReasons.add("BRK interrupt")
+                mnemonic == "KIL" -> work.endReasons.add("KIL / CPU halt")
+                mnemonic == "JMP" && mode == "ind" -> {
+                    val pointer = target ?: 0
+                    val highAddress = if ((pointer and 0x00FF) == 0x00FF) pointer and 0xFF00 else (pointer + 1) and 0xFFFF
+                    val lowValue = readMemory(pointer, state)
+                    val highValue = readMemory(highAddress, state)
+                    val computed = if (lowValue != null && highValue != null) lowValue or (highValue shl 8) else null
+                    if (computed != null) {
+                        scheduleAddress(task.functionId, location, computed, nextMapper, nextCpu, "INDIRECT_JUMP", true)
+                    } else {
+                        if (pointer in 0x8000..0xFFFF) {
+                            mapAddress(pointer, state.mapper)?.let { mapped ->
+                                dataReferences.add(DataReference(
+                                    location.bank, location.address, mapped.bank, mapped.offset,
+                                    pointer, "INDIRECT JMP POINTER / POSSIBLE JUMP TABLE"
+                                ))
+                            }
+                        }
+                        work.endReasons.add("Indirect JMP pointer 0x" + hex(pointer, 4) + " could not be resolved from known RAM or mapped ROM bytes.")
+                    }
+                }
+                mnemonic == "JMP" -> {
+                    val destination = target
+                    if (destination != null) {
+                        scheduleAddress(task.functionId, location, destination, nextMapper, nextCpu, "JUMP", true)
+                    } else {
+                        work.endReasons.add("JMP had no absolute target.")
+                    }
+                }
+                mnemonic == "JSR" -> {
+                    val destinationAddress = target
+                    val destination = destinationAddress?.let { mapAddress(it, nextMapper) }
+                    if (destination == null) {
+                        work.endReasons.add("JSR target 0x" + hex(destinationAddress ?: 0, 4) +
+                            " could not be mapped using the active PRG bank registers.")
+                    } else {
+                        val calleeId = addTask(destination, nextMapper, nextCpu, "JSR from " + task.functionId +
+                            " at 0x" + hex(location.address, 4))
+                        val mapping = when (mapper) {
+                            2 -> if (destinationAddress!! < 0xC000) "UxROM active bank " + (nextMapper.uxromBank ?: "unknown") else "UxROM fixed upper bank"
+                            1 -> "MMC1 mode " + ((nextMapper.mmc1Control ushr 2) and 3) + ", PRG register " + nextMapper.mmc1PrgBank
+                            4 -> "MMC3 PRG mode " + nextMapper.mmc3PrgMode + ", R6/R7 tracked"
+                            7 -> "AxROM bank " + (nextMapper.axromBank ?: "unknown")
+                            else -> "static PRG mapping"
+                        }
+                        callEdges.add(CallEdge(task.functionId, location.bank, location.address,
+                            calleeId, destinationAddress!!, destination.bank, mapping))
+                        val site = CallSite(task.functionId, location.bank, location.address, calleeId, fallthrough)
+                        val sites = callSites.getOrPut(calleeId) { mutableListOf() }
+                        if (site !in sites) sites.add(site)
+                        returnEffects[calleeId]?.forEach { effect -> propagateReturn(site, effect) }
+                    }
+                }
+                mnemonic in branchMnemonics -> {
+                    val branchTarget = target
+                    if (branchTarget != null) {
+                        scheduleAddress(task.functionId, location, branchTarget, nextMapper, nextCpu, "BRANCH_TAKEN", true)
+                    }
+                    enqueueFallthrough("BRANCH_NOT_TAKEN", true)
+                    if (branchTarget != null) {
+                        val targetLoc = mapAddress(branchTarget, nextMapper)
+                        pushFlow(task.functionId, location, targetLoc, "BRANCH_TAKEN")
+                    }
+                    val fallLoc = mapAddress(fallthrough, nextMapper)
+                    pushFlow(task.functionId, location, fallLoc, "BRANCH_NOT_TAKEN")
+                }
+                else -> enqueueFallthrough()
+            }
         }
 
-        if (pending.isNotEmpty()) warnings.add("Function count limit reached; some discovered subroutines were not expanded.")
-        if (reachedLimit) warnings.add("Global instruction limit reached; analysis stopped to protect device memory and response time.")
+        if (globalLimitReached) warnings.add("Global instruction limit reached; the remaining paths were not expanded.")
+        if (tasks.isNotEmpty()) warnings.add("Some queued execution states were omitted by analysis limits.")
         if (entries.none { it.candidates.isNotEmpty() } && !truncated) {
-            warnings.add("No valid NMI/RESET/IRQ entry point was found. Raw linear Assembly is still preserved separately.")
+            warnings.add("No valid NMI/RESET/IRQ entry point was mapped. Raw PRG bytes remain available for inspection.")
+        }
+        if (mapper in setOf(1, 2, 4, 7) && bankSwitches.isEmpty()) {
+            warnings.add("No statically resolved PRG bank-register write was observed. Indexed or indirect mapper writes may still be present.")
         }
 
-        val functions = workResults.values.map { work ->
+        val functions = works.values.map { work ->
             FunctionAnalysis(
-                work.id, work.bank, work.startAddress,
-                seeds[work.id]?.reasons?.toList() ?: emptyList(),
+                work.id, work.bank, work.startAddress, work.roots.toList(),
                 work.instructions.values.sortedWith(compareBy<Instruction>({ it.bank }, { it.offset }, { it.address })),
                 work.blocks.values.sortedWith(compareBy<BlockStart>({ it.bank }, { it.address })),
                 work.endReasons.toList()
             )
         }.sortedWith(compareBy<FunctionAnalysis>({ it.bank }, { it.startAddress }))
 
-        return Result(mapper, fixedBank, prgBytes.size, bankCount, entries, functions,
-            callEdges.toList(), flowEdges.toList(), warnings.distinct(), truncated)
+        return Result(
+            mapper, prgBytes.size, bankCount, entries, functions,
+            callEdges.toList(), flowEdges.toList(), dataReferences.toList(),
+            hardwareAccesses.toList(), bankSwitches.toList(), warnings.toList(), truncated
+        )
     }
 
     fun writeReports(result: Result, outputDirectory: File) {
-        if (!outputDirectory.exists() && !outputDirectory.mkdirs()) error("Could not create NES control-flow report folder.")
+        if (!outputDirectory.exists() && !outputDirectory.mkdirs()) {
+            error("Could not create NES analysis report folder.")
+        }
 
         File(outputDirectory, "nes-function-report.txt").bufferedWriter(Charsets.UTF_8).use { out ->
             out.appendLine("DecompileKIX · NES FUNCTION ANALYSIS")
             out.appendLine("Mapper: " + result.mapper)
             out.appendLine("PRG banks scanned: " + result.bankCount)
             out.appendLine("PRG bytes scanned: " + result.scannedBytes)
-            out.appendLine("Fixed upper bank: " + result.fixedBank)
             out.appendLine("Detected functions: " + result.functions.size)
             out.appendLine("Call edges: " + result.callEdges.size)
             out.appendLine("Control-flow edges: " + result.flowEdges.size)
+            out.appendLine("Resolved PRG bank writes: " + result.bankSwitches.size)
+            out.appendLine("ROM data references: " + result.dataReferences.size)
             out.appendLine()
             out.appendLine("VECTOR ENTRY POINTS")
             result.entries.forEach { entry ->
@@ -331,7 +784,9 @@ internal object NesControlFlowAnalyzer {
             out.appendLine()
             out.appendLine("FUNCTIONS")
             result.functions.forEach { function ->
-                out.append(function.id).append("  bank=").append(function.bank.toString())
+                val name = functionName(function, result)
+                out.append(function.id).append("  ").append(name)
+                    .append("  bank=").append(function.bank.toString())
                     .append("  start=0x").append(hex(function.startAddress, 4))
                     .append("  instructions=").append(function.instructions.size.toString())
                     .append("  blocks=").append(function.blocks.size.toString()).appendLine()
@@ -345,41 +800,104 @@ internal object NesControlFlowAnalyzer {
                 out.appendLine("WARNINGS / LIMITATIONS")
                 result.warnings.forEach { out.appendLine("- " + it) }
             }
-            out.appendLine()
-            out.appendLine("Method: reachability from cartridge NMI/RESET/IRQ vectors, following direct branches, jumps, JSR calls, and fall-through paths.")
-            out.appendLine("Mapper writes, indirect JMP targets, self-modifying code, interrupt timing, and data tables embedded in code are not emulated.")
-            out.appendLine("Unreached bytes remain in nes-prg-disassembly.asm and nes-asm-parts/; they are not discarded.")
         }
 
         File(outputDirectory, "nes-control-flow.txt").bufferedWriter(Charsets.UTF_8).use { out ->
-            out.appendLine("DecompileKIX · NES CONTROL FLOW")
+            out.appendLine("DecompileKIX · NES CONTROL FLOW / BASIC BLOCKS")
             result.functions.forEach { function ->
                 out.appendLine()
-                out.appendLine("FUNCTION " + function.id)
-                function.blocks.forEach { block -> out.appendLine("  BLOCK bank" + block.bank + " 0x" + hex(block.address, 4)) }
+                out.appendLine("FUNCTION " + function.id + " (" + functionName(function, result) + ")")
+                function.blocks.forEach { block ->
+                    out.appendLine("  BLOCK bank" + block.bank + " 0x" + hex(block.address, 4))
+                }
                 result.flowEdges.filter { it.functionId == function.id }.forEach { edge ->
-                    val destination = if (edge.toBank == null || edge.toAddress == null) "unresolved"
+                    val to = if (edge.toBank == null || edge.toAddress == null) "unresolved"
                     else "bank" + edge.toBank + ":0x" + hex(edge.toAddress, 4)
-                    out.appendLine("  " + edge.kind + " bank" + edge.fromBank + ":0x" + hex(edge.fromAddress, 4) + " -> " + destination)
+                    out.appendLine("  " + edge.kind + " bank" + edge.fromBank + ":0x" +
+                        hex(edge.fromAddress, 4) + " -> " + to)
                 }
             }
         }
 
         File(outputDirectory, "nes-call-graph.txt").bufferedWriter(Charsets.UTF_8).use { out ->
             out.appendLine("DecompileKIX · NES CALL GRAPH")
-            out.appendLine("DOT-compatible edge list:")
+            out.appendLine("DOT-compatible graph:")
             out.appendLine("digraph NES_CallGraph {")
-            result.functions.forEach { out.appendLine("  \"" + it.id + "\";") }
+            result.functions.forEach {
+                out.appendLine("  \"" + it.id + "\" [label=\"" + functionName(it, result) + "\\n" + it.id + "\"];")
+            }
             result.callEdges.forEach { edge ->
                 out.appendLine("  \"" + edge.callerId + "\" -> \"" + edge.calleeId +
-                    "\" [label=\"0x" + hex(edge.targetAddress, 4) + " " + edge.mapping + "\"];")
+                    "\" [label=\"0x" + hex(edge.targetAddress, 4) + " bank " + edge.targetBank + "\"];")
             }
             out.appendLine("}")
             out.appendLine()
-            out.appendLine("Readable calls:")
             result.callEdges.forEach { edge ->
-                out.appendLine(edge.callerId + " -> " + edge.calleeId + " at 0x" + hex(edge.targetAddress, 4) +
-                    " (bank " + edge.targetBank + "; " + edge.mapping + ")")
+                out.appendLine(edge.callerId + " -> " + edge.calleeId + " at 0x" +
+                    hex(edge.targetAddress, 4) + " (bank " + edge.targetBank + "; " + edge.mapping + ")")
+            }
+        }
+
+        File(outputDirectory, "nes-bank-switches.txt").bufferedWriter(Charsets.UTF_8).use { out ->
+            out.appendLine("DecompileKIX · PRG BANK SWITCH TRACE")
+            result.bankSwitches.forEach { event ->
+                out.appendLine("bank" + event.bank + " 0x" + hex(event.instructionAddress, 4) +
+                    " writes 0x" + hex(event.registerAddress, 4) + " value=" +
+                    (event.value?.let { "0x" + hex(it, 2) } ?: "unknown") +
+                    " -> " + event.description)
+            }
+            if (result.bankSwitches.isEmpty()) out.appendLine("No resolved bank write found.")
+        }
+
+        File(outputDirectory, "nes-data-map.txt").bufferedWriter(Charsets.UTF_8).use { out ->
+            val codeBytes = LinkedHashSet<String>()
+            result.functions.forEach { function ->
+                function.instructions.forEach { instruction ->
+                    instruction.bytes.indices.forEach { index ->
+                        codeBytes.add(instruction.bank.toString() + ":" + (instruction.offset + index))
+                    }
+                }
+            }
+            val dataBytes = LinkedHashMap<String, DataReference>()
+            result.dataReferences.forEach { reference ->
+                val length = if (reference.kind.contains("INDEXED")) 0x100 else 2
+                for (i in 0 until length) {
+                    val key = reference.targetBank.toString() + ":" + (reference.targetOffset + i)
+                    if (key !in codeBytes) dataBytes.putIfAbsent(key, reference)
+                }
+            }
+
+            out.appendLine("DecompileKIX · NES CODE / DATA CLASSIFICATION")
+            out.appendLine("Reachable instruction bytes: " + codeBytes.size)
+            out.appendLine("Referenced, non-code candidate bytes: " + dataBytes.size)
+            out.appendLine("Unreached bytes are UNKNOWN, not automatically called data.")
+            out.appendLine()
+            out.appendLine("ROM DATA REFERENCES")
+            result.dataReferences.distinctBy { it.sourceBank.toString() + ":" + it.sourceAddress + ":" + it.targetBank + ":" + it.targetOffset }
+                .forEach { ref ->
+                    out.appendLine("bank" + ref.sourceBank + " 0x" + hex(ref.sourceAddress, 4) +
+                        " -> bank" + ref.targetBank + "+0x" + hex(ref.targetOffset, 4) +
+                        " (CPU 0x" + hex(ref.targetAddress, 4) + "): " + ref.kind)
+                }
+            out.appendLine()
+            out.appendLine("REFERENCED DATA CANDIDATES")
+            dataBytes.entries.take(12000).forEach { (key, ref) ->
+                out.appendLine(key + " referenced by bank" + ref.sourceBank + " 0x" + hex(ref.sourceAddress, 4))
+            }
+            out.appendLine()
+            out.appendLine("CLASSIFICATION RULES")
+            out.appendLine("REACHABLE_CODE: reached from reset/NMI/IRQ or a resolved call/jump/branch path.")
+            out.appendLine("REFERENCED_DATA: a ROM address is read as data; indexed reads receive a 256-byte candidate window.")
+            out.appendLine("UNREACHED_UNKNOWN: no proof of code or data. It may be a jump table, graphics-like bytes, code behind an indirect jump, or unused content.")
+            out.appendLine("CHR-ROM and other extracted assets remain binary files; they are never fed into the 6502 instruction decoder.")
+        }
+
+        writeSymbolHeader(result, outputDirectory)
+        annotateAssemblyListing(File(outputDirectory, "nes-prg-disassembly.asm"), result)
+        val parts = File(outputDirectory, "nes-asm-parts")
+        if (parts.isDirectory) {
+            parts.listFiles()?.filter { it.isFile && it.extension.equals("asm", true) }?.forEach {
+                annotateAssemblyListing(it, result, preserveRawCopy = false)
             }
         }
 
@@ -387,22 +905,24 @@ internal object NesControlFlowAnalyzer {
             append("{\n")
             append("  \"mapper\": ").append(result.mapper).append(",\n")
             append("  \"scannedBytes\": ").append(result.scannedBytes).append(",\n")
-            append("  \"fixedBank\": ").append(result.fixedBank).append(",\n")
+            append("  \"bankCount\": ").append(result.bankCount).append(",\n")
+            append("  \"functionCount\": ").append(result.functions.size).append(",\n")
+            append("  \"callCount\": ").append(result.callEdges.size).append(",\n")
             append("  \"entries\": [")
             append(result.entries.joinToString(",") { entry ->
                 "{\"name\":\"" + jsonEscape(entry.name) + "\",\"address\":" + entry.address +
-                    ",\"candidates\":[" + entry.candidates.joinToString(",") { candidate ->
-                    "{\"bank\":" + candidate.bank + ",\"address\":" + candidate.address + "}"
+                    ",\"candidates\":[" + entry.candidates.joinToString(",") { loc ->
+                    "{\"bank\":" + loc.bank + ",\"address\":" + loc.address + "}"
                 } + "]}"
             })
             append("],\n")
             append("  \"functions\": [")
             append(result.functions.joinToString(",") { function ->
-                "{\"id\":\"" + jsonEscape(function.id) + "\",\"bank\":" + function.bank +
+                "{\"id\":\"" + jsonEscape(function.id) + "\",\"name\":\"" +
+                    jsonEscape(functionName(function, result)) + "\",\"bank\":" + function.bank +
                     ",\"startAddress\":" + function.startAddress +
                     ",\"instructionCount\":" + function.instructions.size +
-                    ",\"blockCount\":" + function.blocks.size +
-                    ",\"roots\":[" + function.roots.joinToString(",") { "\"" + jsonEscape(it) + "\"" } + "]}"
+                    ",\"blockCount\":" + function.blocks.size + "}"
             })
             append("],\n")
             append("  \"calls\": [")
@@ -412,11 +932,144 @@ internal object NesControlFlowAnalyzer {
                     ",\"targetBank\":" + edge.targetBank + "}"
             })
             append("],\n")
+            append("  \"bankSwitches\": [")
+            append(result.bankSwitches.joinToString(",") { event ->
+                "{\"instructionAddress\":" + event.instructionAddress +
+                    ",\"registerAddress\":" + event.registerAddress +
+                    ",\"value\":" + (event.value ?: -1) +
+                    ",\"selectedBank\":" + (event.selectedBank ?: -1) + "}"
+            })
+            append("],\n")
             append("  \"warnings\": [")
             append(result.warnings.joinToString(",") { "\"" + jsonEscape(it) + "\"" })
             append("]\n}\n")
         }, Charsets.UTF_8)
     }
+
+    private fun writeSymbolHeader(result: Result, outputDirectory: File) {
+        val ramAddresses = LinkedHashSet<Int>()
+        result.functions.forEach { function ->
+            function.instructions.forEach { instruction ->
+                val lo = instruction.bytes.getOrNull(1) ?: return@forEach
+                val hi = instruction.bytes.getOrElse(2) { 0 }
+                val base = when (instruction.mode) {
+                    "zp", "zpx", "zpy", "indx", "indy" -> lo
+                    "abs", "abx", "aby", "ind" -> lo or (hi shl 8)
+                    else -> -1
+                }
+                if (base in 0x0000..0x07FF) ramAddresses.add(base and 0x07FF)
+            }
+        }
+        val names = hardwareNames()
+        File(outputDirectory, "nes-hardware-symbols.h").writeText(buildString {
+            appendLine("/* DecompileKIX · NES 2A03 / PPU / APU register symbols */")
+            names.forEach { (address, name) ->
+                appendLine("#define " + name + " ((uint16_t)0x" + hex(address, 4) + ")")
+            }
+            ramAddresses.sorted().forEach { address ->
+                appendLine("#define NES_RAM_" + hex(address, 4) + " ((uint16_t)0x" + hex(address, 4) + ")")
+            }
+        }, Charsets.UTF_8)
+
+        File(outputDirectory, "nes-symbol-map.txt").writeText(buildString {
+            appendLine("DecompileKIX · NES SYMBOL MAP")
+            appendLine("Hardware register names are exact documented aliases.")
+            appendLine("RAM labels are address-derived placeholders; their game-specific meaning is not inferred.")
+            appendLine()
+            names.forEach { (address, name) ->
+                appendLine("0x" + hex(address, 4) + "  " + name)
+            }
+            appendLine()
+            appendLine("REFERENCED RAM")
+            ramAddresses.sorted().forEach { address ->
+                appendLine("0x" + hex(address, 4) + "  NES_RAM_" + hex(address, 4))
+            }
+        }, Charsets.UTF_8)
+    }
+
+    private fun annotateAssemblyListing(file: File, result: Result, preserveRawCopy: Boolean = true) {
+        if (!file.isFile) return
+        if (preserveRawCopy) {
+            val raw = File(file.parentFile, file.nameWithoutExtension + ".raw.asm")
+            if (!raw.exists()) file.copyTo(raw, overwrite = false)
+        }
+
+        val codeStarts = result.functions.flatMap { it.instructions }
+            .map { it.bank.toString() + ":" + it.offset }.toSet()
+        val dataStarts = result.dataReferences.map {
+            it.targetBank.toString() + ":" + it.targetOffset
+        }.toSet()
+        val rowPattern = Regex("^(bank\\d+)\\+([0-9A-Fa-f]{4})(\\s{2,}.*)$")
+        val lines = file.readLines(Charsets.UTF_8)
+        file.writeText(buildString {
+            lines.forEach { line ->
+                val match = rowPattern.matchEntire(line)
+                if (match == null) appendLine(line)
+                else {
+                    val bank = match.groupValues[1].removePrefix("bank").toIntOrNull()
+                    val offset = match.groupValues[2].toIntOrNull(16)
+                    val key = if (bank != null && offset != null) bank.toString() + ":" + offset else ""
+                    val classification = when {
+                        key in codeStarts -> "[REACHABLE_CODE]"
+                        key in dataStarts -> "[REFERENCED_DATA_CANDIDATE]"
+                        else -> "[UNREACHED_UNKNOWN]"
+                    }
+                    appendLine(line + "  ; " + classification)
+                }
+            }
+        }, Charsets.UTF_8)
+    }
+
+    private fun functionName(
+        function: FunctionAnalysis,
+        result: Result
+    ): String {
+        val vectorRoots = function.roots.joinToString(" ").lowercase(Locale.ROOT)
+        if ("vector reset" in vectorRoots) return "reset"
+        if ("vector nmi" in vectorRoots) return "nmi_handler"
+        if ("vector irq/brk" in vectorRoots) return "irq_handler"
+        val refs = result.hardwareAccesses.filter { it.bank == function.bank && it.instructionAddress in function.instructions.map { instruction -> instruction.address }.toSet() }
+        return when {
+            refs.any { it.registerAddress == 0x4016 } -> "controller_io_" + hex(function.startAddress, 4)
+            refs.any { it.registerAddress == 0x4014 } -> "oam_dma_" + hex(function.startAddress, 4)
+            refs.any { it.registerAddress in 0x2000..0x2007 } -> "ppu_io_" + hex(function.startAddress, 4)
+            refs.any { it.registerAddress in 0x4000..0x4017 } -> "apu_io_" + hex(function.startAddress, 4)
+            else -> "subroutine_" + function.id.lowercase(Locale.ROOT)
+        }
+    }
+
+    private fun hardwareNames(): Map<Int, String> = linkedMapOf(
+        0x2000 to "NES_PPUCTRL",
+        0x2001 to "NES_PPUMASK",
+        0x2002 to "NES_PPUSTATUS",
+        0x2003 to "NES_OAMADDR",
+        0x2004 to "NES_OAMDATA",
+        0x2005 to "NES_PPUSCROLL",
+        0x2006 to "NES_PPUADDR",
+        0x2007 to "NES_PPUDATA",
+        0x4000 to "NES_APU_PULSE1_CTRL",
+        0x4001 to "NES_APU_PULSE1_SWEEP",
+        0x4002 to "NES_APU_PULSE1_TIMER_LO",
+        0x4003 to "NES_APU_PULSE1_TIMER_HI",
+        0x4004 to "NES_APU_PULSE2_CTRL",
+        0x4005 to "NES_APU_PULSE2_SWEEP",
+        0x4006 to "NES_APU_PULSE2_TIMER_LO",
+        0x4007 to "NES_APU_PULSE2_TIMER_HI",
+        0x4008 to "NES_APU_TRIANGLE_CTRL",
+        0x400A to "NES_APU_TRIANGLE_TIMER_LO",
+        0x400B to "NES_APU_TRIANGLE_TIMER_HI",
+        0x400C to "NES_APU_NOISE_CTRL",
+        0x400E to "NES_APU_NOISE_PERIOD",
+        0x400F to "NES_APU_NOISE_LENGTH",
+        0x4010 to "NES_DMC_CTRL",
+        0x4011 to "NES_DMC_DIRECT_LOAD",
+        0x4012 to "NES_DMC_SAMPLE_ADDRESS",
+        0x4013 to "NES_DMC_SAMPLE_LENGTH",
+        0x4014 to "NES_OAM_DMA",
+        0x4015 to "NES_APU_STATUS",
+        0x4016 to "NES_CONTROLLER_1",
+        0x4017 to "NES_APU_FRAME_COUNTER"
+    )
 
     private fun u16(bytes: ByteArray, offset: Int): Int =
         (bytes[offset].toInt() and 0xFF) or ((bytes[offset + 1].toInt() and 0xFF) shl 8)
