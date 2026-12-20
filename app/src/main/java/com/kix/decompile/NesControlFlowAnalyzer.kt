@@ -21,7 +21,7 @@ internal object NesControlFlowAnalyzer {
     private const val MAX_STATES_PER_FUNCTION = 4096
     private const val MAX_ABSTRACT_RAM_CELLS = 128
 
-    data class Location(val bank: Int, val offset: Int, val address: Int) {
+    data class Location(val bank: Int, val offset: Int, val address: Int) : java.io.Serializable {
         val key: String get() = bank.toString() + ":" + offset.toString() + ":" + address.toString()
         val fileOffset: Int get() = bank * BANK_16K + offset
     }
@@ -36,12 +36,12 @@ internal object NesControlFlowAnalyzer {
         val operand: String,
         val target: Int?,
         val fallthrough: Int?
-    ) : java.io.Serializable : java.io.Serializable {
+    ) : java.io.Serializable {
         val key: String get() = bank.toString() + ":" + offset.toString() + ":" + address.toString()
     }
 
-    data class BlockStart(val bank: Int, val address: Int)
-    data class EntryPoint(val name: String, val address: Int, val candidates: List<Location>)
+    data class BlockStart(val bank: Int, val address: Int) : java.io.Serializable
+    data class EntryPoint(val name: String, val address: Int, val candidates: List<Location>) : java.io.Serializable
 
     data class FunctionAnalysis(
         val id: String,
@@ -51,7 +51,7 @@ internal object NesControlFlowAnalyzer {
         val instructions: List<Instruction>,
         val blocks: List<BlockStart>,
         val endReasons: List<String>
-    ) : java.io.Serializable : java.io.Serializable : java.io.Serializable
+    ) : java.io.Serializable
 
     data class CallEdge(
         val callerId: String,
