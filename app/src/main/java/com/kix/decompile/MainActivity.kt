@@ -200,9 +200,9 @@ private fun DecompileKixApp(
     var projectRefreshToken by remember { mutableStateOf(0) }
 
     val filePicker = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.OpenDocument()
-    ) { uri ->
-        if (uri != null) {
+        contract = ActivityResultContracts.OpenMultipleDocuments()
+    ) { uris ->
+        if (uris.isNotEmpty()) {
             if (!storageReady) {
                 showPermissionDialog = true
             } else {
@@ -210,12 +210,17 @@ private fun DecompileKixApp(
                     isImporting = true
                     try {
                         val imported = withContext(Dispatchers.IO) {
-                            importFile(context, uri, storagePath)
+                            importFiles(context, uris, storagePath)
                         }
                         projects = withContext(Dispatchers.IO) { readProjects(storagePath) }
                         selectedProject = imported
                         activeTab = AppTab.PROJECTS
-                        Toast.makeText(context, "File added to your workspace", Toast.LENGTH_SHORT).show()
+                        val itemCount = uris.size
+                        Toast.makeText(
+                            context,
+                            if (itemCount > 1) "$itemCount files added to one project" else "File added to your workspace",
+                            Toast.LENGTH_LONG
+                        ).show()
                     } catch (error: Exception) {
                         Toast.makeText(
                             context,
@@ -246,7 +251,7 @@ private fun DecompileKixApp(
             try {
                 val resultMessage = withContext(Dispatchers.IO) {
                     val inputDirectory = File(project.folderPath, "input")
-                    val inputFile = inputDirectory.listFiles()?.firstOrNull { it.isFile }
+                    val inputFile = projectInputFile(project)
                     if (inputFile == null) {
                         "Analysis failed: the imported input file is missing."
                     } else {
@@ -1505,23 +1510,39 @@ private fun BottomNavigation(selected: AppTab, onSelect: (AppTab) -> Unit) {
     }
 }
 
-private fun importFile(context: Context, uri: Uri, storagePath: String): ProjectEntry {
-    val metadata = context.contentResolver.query(
-        uri,
-        arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE),
-        null,
-        null,
-        null
-    )?.use { cursor ->
-        if (cursor.moveToFirst()) {
-            val nameIndex = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-            val sizeIndex = cursor.getColumnIndex(OpenableColumns.SIZE)
-            val name = if (nameIndex >= 0) cursor.getString(nameIndex) else null
-            val size = if (sizeIndex >= 0 && !cursor.isNull(sizeIndex)) cursor.getLong(sizeIndex) else -1L
-            name to size
-        } else null
+private data class ImportSource(
+    val uri: Uri,
+    val name: String,
+    val size: Long
+)
+
+private fun importFiles(context: Context, uris: List<Uri>, storagePath: String): ProjectEntry {
+    require(uris.isNotEmpty()) { "No files were selected." }
+    val sources = uris.distinct().map { uri ->
+        val metadata = context.contentResolver.query(
+            uri,
+            arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE),
+            null,
+            null,
+            null
+        )?.use { cursor ->
+            if (cursor.moveToFirst()) {
+                val nameIndex = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                val sizeIndex = cursor.getColumnIndex(OpenableColumns.SIZE)
+                val name = if (nameIndex >= 0) cursor.getString(nameIndex) else null
+                val size = if (sizeIndex >= 0 && !cursor.isNull(sizeIndex)) cursor.getLong(sizeIndex) else -1L
+                name to size
+            } else null
+        }
+        ImportSource(
+            uri,
+            metadata?.first?.takeIf { it.isNotBlank() } ?: "imported_file",
+            metadata?.second?.coerceAtLeast(0L) ?: 0L
+        )
     }
-    val originalName = metadata?.first?.takeIf { it.isNotBlank() } ?: "imported_file"
+    val primary = sources.firstOrNull { it.name.substringAfterLast('.', "").equals("cue", true) }
+        ?: sources.first()
+    val originalName = primary.name.replace(Regex("[/\\\\]"), "_")
     val extension = originalName.substringAfterLast('.', "").lowercase(Locale.ROOT)
     val baseName = originalName.substringBeforeLast('.', originalName)
         .replace(Regex("[^A-Za-z0-9._ -]"), "_")
@@ -1541,22 +1562,45 @@ private fun importFile(context: Context, uri: Uri, storagePath: String): Project
     val outputFolder = File(projectFolder, "output")
     if (!inputFolder.mkdirs() || !outputFolder.mkdirs()) error("Could not create project folders")
 
-    val safeFileName = originalName.replace(Regex("[/\\\\]"), "_")
-    val destination = File(inputFolder, safeFileName)
-    val input = context.contentResolver.openInputStream(uri) ?: error("Cannot open selected file")
-    input.use { source ->
-        FileOutputStream(destination).use { target -> source.copyTo(target) }
+    val primaryDestination = File(inputFolder, originalName)
+    copyUriToFile(context, primary.uri, primaryDestination)
+
+    // When users multi-select a CUE sheet and its BIN tracks, preserve the paths
+    // declared in the CUE so the disc reader can resolve each data-track FILE.
+    val cueReferences = if (extension == "cue") {
+        Iso9660Engine.cueReferencedFiles(primaryDestination)
+    } else emptyList()
+    val unusedCueReferences = cueReferences.toMutableList()
+    val inputRoot = inputFolder.canonicalFile
+    sources.filter { it.uri != primary.uri }.forEachIndexed { index, source ->
+        val matchedReference = unusedCueReferences.firstOrNull { reference ->
+            File(reference).name.equals(source.name, ignoreCase = true)
+        }
+        if (matchedReference != null) unusedCueReferences.remove(matchedReference)
+        val relativeName = (matchedReference ?: source.name).replace('\\', '/').trimStart('/')
+        val safeRelative = relativeName.split('/').filter { it.isNotBlank() && it != "." }
+        require(safeRelative.isNotEmpty() && safeRelative.none { it == ".." }) {
+            "A selected companion file has an unsafe relative path."
+        }
+        val destination = File(inputRoot, safeRelative.joinToString(File.separator)).canonicalFile
+        require(destination.toPath().startsWith(inputRoot.toPath())) {
+            "A selected companion file is outside the project input folder."
+        }
+        destination.parentFile?.let { if (!it.exists() && !it.mkdirs()) error("Could not create companion-file folder.") }
+        val finalDestination = if (destination.exists()) {
+            File(destination.parentFile, destination.nameWithoutExtension + "-" + (index + 2) + "." + destination.extension)
+        } else destination
+        copyUriToFile(context, source.uri, finalDestination)
     }
 
-    val createdAt = System.currentTimeMillis()
-    val actualSize = destination.length().takeIf { it > 0L } ?: metadata?.second?.coerceAtLeast(0L) ?: 0L
+    val actualSize = primaryDestination.length().takeIf { it > 0L } ?: primary.size
     val projectName = projectFolder.name
     val info = JSONObject()
         .put("name", projectName)
         .put("originalName", originalName)
         .put("extension", extension.ifBlank { "file" })
         .put("size", actualSize)
-        .put("createdAt", createdAt)
+        .put("createdAt", System.currentTimeMillis())
     File(projectFolder, ".project.json").writeText(info.toString(2))
 
     return ProjectEntry(
@@ -1564,9 +1608,24 @@ private fun importFile(context: Context, uri: Uri, storagePath: String): Project
         originalName = originalName,
         extension = extension.uppercase(Locale.ROOT).ifBlank { "FILE" },
         size = actualSize,
-        createdAt = createdAt,
+        createdAt = info.getLong("createdAt"),
         folderPath = projectFolder.absolutePath
     )
+}
+
+private fun copyUriToFile(context: Context, uri: Uri, destination: File) {
+    destination.parentFile?.let { if (!it.exists() && !it.mkdirs()) error("Could not create import folder.") }
+    val input = context.contentResolver.openInputStream(uri) ?: error("Cannot open selected file: $uri")
+    input.use { source ->
+        FileOutputStream(destination).use { target -> source.copyTo(target) }
+    }
+}
+
+private fun projectInputFile(project: ProjectEntry): File? {
+    val directory = File(project.folderPath, "input")
+    val files = directory.listFiles()?.filter { it.isFile }.orEmpty()
+    return files.firstOrNull { it.name.equals(project.originalName, ignoreCase = true) }
+        ?: files.firstOrNull()
 }
 
 private fun readProjects(storagePath: String): List<ProjectEntry> {
