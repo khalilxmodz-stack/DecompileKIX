@@ -258,7 +258,7 @@ private fun DecompileKixApp(
                         val outputRoot = File(project.folderPath, "output")
                     val extension = project.extension.uppercase(Locale.ROOT)
                     when {
-                            ConsoleRomAnalyzer.supports(inputFile) ->
+                            ConsoleRomAnalyzer.supportsPsxExecutable(inputFile) ->
                                 ConsoleRomAnalyzer.analyze(inputFile, File(outputRoot, "console-rom")) { stage, current, total ->
                                     activity?.runOnUiThread {
                                         analysisMessage = if (total > 0 && stage.contains("Tracing")) {
@@ -280,11 +280,11 @@ private fun DecompileKixApp(
                                 val bootExecutable = bootRelativePath?.let { relative ->
                                     val root = extractedRoot.canonicalFile
                                     val candidate = File(root, relative.replace('/', File.separatorChar)).canonicalFile
-                                    candidate.takeIf { candidate.toPath().startsWith(root.toPath()) && ConsoleRomAnalyzer.supports(candidate) }
+                                    candidate.takeIf { candidate.toPath().startsWith(root.toPath()) && ConsoleRomAnalyzer.supportsPsxExecutable(candidate) }
                                 }
                                 val discoveredExecutables = if (extractedRoot.isDirectory) {
                                     extractedRoot.walkTopDown()
-                                        .filter { it.isFile && ConsoleRomAnalyzer.supports(it) }
+                                        .filter { it.isFile && ConsoleRomAnalyzer.supportsPsxExecutable(it) }
                                         .take(16).toList()
                                 } else emptyList()
                                 val mainExecutable = bootExecutable ?: discoveredExecutables.firstOrNull()
