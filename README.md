@@ -45,8 +45,6 @@ The C output is reorganized around detected functions and basic blocks. nes-pseu
 
 ## PlayStation 1 and PS2 pseudo-C
 
-NES `.nes` iNES/NES 2.0 files are reported by mapper and header metadata; trainer, PRG and CHR data are extracted and PRG receives a bank-aware 6502 listing. Mapper switching is not emulated, so CPU bank addresses are approximate.
-
 PlayStation 1 `PS-X EXE` files use the 0x800-byte executable header and produce both `psx-disassembly.asm` and `psx-pseudocode.c`. PS2 MIPS ELF disassembly also produces `disassembly-pseudocode.c`. These are instruction-level lifts, not recovery of original C/C++ source or proprietary game structures.
 
 ## Compact sharing
