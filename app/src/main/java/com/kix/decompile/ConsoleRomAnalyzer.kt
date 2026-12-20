@@ -2,6 +2,13 @@ package com.kix.decompile
 import java.io.File
 import java.io.FileOutputStream
 import java.io.RandomAccessFile
+import java.io.BufferedOutputStream
+import java.io.FileInputStream
+import java.io.Serializable
+import java.io.ObjectInputStream
+import java.io.ObjectOutputStream
+import java.util.zip.GZIPInputStream
+import java.util.zip.GZIPOutputStream
 import java.util.Locale
 
 /** NES iNES/NES 2.0 and PlayStation PS-X EXE read-only analyzer. */
@@ -65,13 +72,13 @@ internal object ConsoleRomAnalyzer {
         }.getOrDefault(false)
     }
 
-    fun analyze(input: File, output: File): String {
+    fun analyze(input: File, output: File, onProgress: ((String, Int, Int) -> Unit)? = null): String {
         require(supports(input)) { "Unsupported console file. Expected NES iNES/NES 2.0 or PS-X EXE." }
         if (!output.exists() && !output.mkdirs()) error("Could not create console output directory.")
         RandomAccessFile(input, "r").use { raf ->
             val signature = ByteArray(8); raf.seek(0); raf.readFully(signature)
             return if (signature.toString(Charsets.US_ASCII).startsWith("PS-X EXE"))
-                analyzePsx(input, raf, output) else analyzeNes(input, raf, output)
+                analyzePsx(input, raf, output) else analyzeNes(input, raf, output, onProgress)
         }
     }
 
@@ -122,7 +129,12 @@ internal object ConsoleRomAnalyzer {
         return "PS1 PS-X EXE analyzed: $size text bytes processed; $pseudoRows pseudo-C rows generated."
     }
 
-    private fun analyzeNes(input: File, raf: RandomAccessFile, out: File): String {
+    private fun analyzeNes(
+        input: File,
+        raf: RandomAccessFile,
+        out: File,
+        onProgress: ((String, Int, Int) -> Unit)?
+    ): String {
         val h = ByteArray(HEADER); raf.seek(0); raf.readFully(h)
         val f6 = h[6].toInt() and 255; val f7 = h[7].toInt() and 255
         val nes2 = (f7 and 0x0C) == 0x08
@@ -149,37 +161,8 @@ internal object ConsoleRomAnalyzer {
         val trainerName = trainer?.name ?: "none"
         val chrName = chr?.name ?: "CHR RAM/no CHR-ROM"
         val asm = File(out, "nes-prg-disassembly.asm")
-        asm.bufferedWriter(Charsets.UTF_8).use { w ->
-            w.appendLine("; DecompileKIX · NES 6502 PRG ROM")
-            w.appendLine("; Format: $formatName; mapper=$mapper submapper=$submapper")
-            w.appendLine("; Bank CPU addresses are estimates; mapper switching is not emulated.")
-            var p = 0
-            while (p < rom.size) {
-                val bank = p / 0x4000
-                val inBank = p % 0x4000
-                val end = minOf(rom.size, (bank + 1) * 0x4000)
-                val base = when { prgSize == 16384L -> 0xC000; prgSize == 32768L -> 0x8000; bank == banks - 1 -> 0xC000; else -> 0x8000 }
-                if (inBank == 0) {
-                    w.appendLine()
-                    w.appendLine("; ===== PRG bank $bank, approximate CPU base 0x${base.toString(16).uppercase(Locale.ROOT)} =====")
-                }
-                val op = ops[rom[p].toInt() and 255]
-                val len = when (op.mode) { "imp","acc" -> 1; "imm","zp","zpx","zpy","indx","indy","rel" -> 2; else -> 3 }
-                if (p + len > end) {
-                    w.appendLine(String.format(Locale.ROOT, "bank%02d+%04X  .byte 0x%02X ; bank boundary", bank, inBank, rom[p].toInt() and 255)); p++; continue
-                }
-                val lo = if (len > 1) rom[p + 1].toInt() and 255 else 0
-                val hi = if (len > 2) rom[p + 2].toInt() and 255 else 0
-                val raw = (0 until len).joinToString(" ") { "%02X".format(Locale.ROOT, rom[p + it].toInt() and 255) }
-                w.append(String.format(Locale.ROOT, "bank%02d+%04X  %-8s  ", bank, inBank, raw))
-                    .append(op.name.padEnd(4)).append(" ").append(operand(op.mode, lo, hi, base + inBank))
-                    .append(if (op.name in unofficial) " ; unofficial opcode" else "")
-                w.newLine()
-                p += len
-            }
-            if (prgSize > count) w.appendLine("; LIMIT: listing covers first $count of $prgSize PRG bytes.")
-        }
-        val pseudoCMessage = NesPseudoCDecompiler.generate(asm, out)
+        // Vector-based tracing determines the instruction boundaries before Assembly is written.
+       val pseudoCMessage = NesPseudoCDecompiler.generate(asm, out)
         val vectorBytes = ByteArray(6)
         if (prgSize >= 6) {
             raf.seek(prgOffset + prgSize - 6)
@@ -190,8 +173,21 @@ internal object ConsoleRomAnalyzer {
                 ", RESET=0x" + hex(u16(vectorBytes, 2).toLong(), 4) +
                 ", IRQ=0x" + hex(u16(vectorBytes, 4).toLong(), 4)
         } else "unavailable"
-        val controlFlow = NesControlFlowAnalyzer.analyze(rom, mapper, vectorBytes, prgSize > count)
+        val checkpointFile = File(out, "nes-analysis-checkpoint.bin")
+        val cachedFlow = loadNesCheckpoint(checkpointFile, input, mapper, count)
+        val controlFlow = cachedFlow ?: NesControlFlowAnalyzer.analyze(
+            rom, mapper, vectorBytes, prgSize > count
+        ) { stage, current, total ->
+            onProgress?.invoke(stage, current, total)
+            if (current > 0 && current % 12000 == 0) writeProgressMarker(out, stage, current, total)
+        }.also { result -> saveNesCheckpoint(checkpointFile, input, mapper, count, result) }
+        if (cachedFlow != null) onProgress?.invoke("Resuming from saved control-flow checkpoint", 1, 1)
+        onProgress?.invoke("Writing vector-led Assembly", 0, controlFlow.functions.sumOf { it.instructions.size })
+        writeReachableAssemblyListing(asm, controlFlow)
+        writeAssemblyIndex(out, controlFlow)
+        onProgress?.invoke("Saving analysis reports", 1, 4)
         NesControlFlowAnalyzer.writeReports(controlFlow, out, rom)
+        onProgress?.invoke("Generating pseudo-C and function files", 2, 4)
         val controlFlowCMessage = NesPseudoCDecompiler.generateControlFlow(controlFlow, out)
         val mirror = when { (f6 and 8) != 0 -> "Four-screen"; (f6 and 1) != 0 -> "Vertical"; else -> "Horizontal" }
         val trailing = raf.length() - prgOffset - prgSize - chrSize
@@ -208,19 +204,147 @@ internal object ConsoleRomAnalyzer {
             appendLine("Trailing undeclared bytes: $trailing")
             appendLine("Extracted: ${prg.name}, $chrName")
             appendLine("Assembly: ${asm.name}")
-            appendLine("Split Assembly: nes-asm-parts/")
-            appendLine("Raw linear pseudo-C: nes-pseudocode-linear.c")
+            appendLine("Grouped Assembly: nes-reachable-assembly.asm")
+            appendLine("Assembly strategy: vector-led control-flow tracing; no linear sweep")
             appendLine("Reachable pseudo-C: nes-pseudocode.c")
             appendLine("Function report: nes-function-report.txt")
             appendLine("Control flow: nes-control-flow.txt / nes-control-flow.json")
             appendLine("Call graph: nes-call-graph.txt")
             appendLine("Per-function C / ASM: nes-functions/")
             appendLine("Index: nes-assembly-index.txt")
-            appendLine("C output note: reachable 6502 instruction lift plus a retained linear reference; not original source.")
+            appendLine("C output note: reachable 6502 instruction lift; not original source.")
             if (prgSize > count) appendLine("WARNING: disassembly limited to $count bytes.")
-            appendLine("Limitations: no mapper emulation, graphics/audio decoder or bank-state reconstruction. CPU bank addresses are approximate.")
+            controlFlow.warnings.forEach { appendLine("WARNING: " + it) }
+            appendLine("Checkpoint: nes-analysis-checkpoint.bin is reused for the exact unchanged input file.")
         })
-        return "NES ROM analyzed: mapper " + mapper + ", PRG " + prgSize + " bytes, CHR " + chrSize + " bytes. " + pseudoCMessage + " " + controlFlowCMessage
+        writeProgressMarker(out, "Complete", controlFlow.functions.sumOf { it.instructions.size }, controlFlow.functions.sumOf { it.instructions.size })
+        onProgress?.invoke("NES analysis complete", 4, 4)
+        return "NES ROM analyzed: mapper " + mapper + ", PRG " + prgSize + " bytes, CHR " + chrSize + " bytes. " + controlFlowCMessage
+    }
+
+    private data class NesAnalysisCheckpoint(
+        val schema: Int,
+        val path: String,
+        val length: Long,
+        val modified: Long,
+        val mapper: Int,
+        val prgBytes: Int,
+        val result: NesControlFlowAnalyzer.Result
+    ) : Serializable
+
+    private fun loadNesCheckpoint(
+        checkpoint: File,
+        input: File,
+        mapper: Int,
+        prgBytes: Int
+    ): NesControlFlowAnalyzer.Result? {
+        if (!checkpoint.isFile || checkpoint.length() == 0L) return null
+        return runCatching {
+            ObjectInputStream(GZIPInputStream(FileInputStream(checkpoint).buffered())).use { stream ->
+                val saved = stream.readObject() as? NesAnalysisCheckpoint ?: return@use null
+                if (saved.schema != 2 ||
+                    saved.path != input.canonicalPath ||
+                    saved.length != input.length() ||
+                    saved.modified != input.lastModified() ||
+                    saved.mapper != mapper ||
+                    saved.prgBytes != prgBytes
+                ) null else saved.result
+            }
+        }.getOrNull()
+    }
+
+    private fun saveNesCheckpoint(
+        checkpoint: File,
+        input: File,
+        mapper: Int,
+        prgBytes: Int,
+        result: NesControlFlowAnalyzer.Result
+    ) {
+        val temporary = File(checkpoint.parentFile, checkpoint.name + ".tmp")
+        ObjectOutputStream(GZIPOutputStream(BufferedOutputStream(FileOutputStream(temporary)))).use { stream ->
+            stream.writeObject(NesAnalysisCheckpoint(
+                2, input.canonicalPath, input.length(), input.lastModified(), mapper, prgBytes, result
+            ))
+        }
+        if (checkpoint.exists() && !checkpoint.delete()) {
+            temporary.delete()
+            error("Could not replace the existing NES analysis checkpoint.")
+        }
+        if (!temporary.renameTo(checkpoint)) {
+            temporary.delete()
+            error("Could not finalize the NES analysis checkpoint.")
+        }
+    }
+
+    private fun writeProgressMarker(output: File, stage: String, current: Int, total: Int) {
+        val target = File(output, "nes-analysis-progress.txt")
+        val temporary = File(output, target.name + ".tmp")
+        temporary.writeText(
+            "stage=" + stage + "\ncompleted=" + current + "\ntotal=" + total + "\n",
+            Charsets.UTF_8
+        )
+        if (target.exists()) target.delete()
+        temporary.renameTo(target)
+    }
+
+    private fun writeAssemblyIndex(output: File, result: NesControlFlowAnalyzer.Result) {
+        File(output, "nes-assembly-index.txt").writeText(buildString {
+            appendLine("DecompileKIX · VECTOR-LED NES ASSEMBLY INDEX")
+            appendLine("Reachable functions: " + result.functions.size)
+            appendLine("Reachable instructions: " + result.functions.sumOf { it.instructions.size })
+            appendLine("Only vector-reachable instructions and resolved control-flow targets are decoded.")
+            appendLine("Unreached bytes remain in the complete prg-rom.bin; they are not linearly swept.")
+            appendLine("Primary listing: nes-prg-disassembly.asm")
+            appendLine("Grouped listing: nes-reachable-assembly.asm")
+            appendLine("Per-function Assembly and C: nes-functions/")
+        }, Charsets.UTF_8)
+    }
+
+    private fun writeReachableAssemblyListing(
+        file: File,
+        result: NesControlFlowAnalyzer.Result
+    ) {
+        val byPhysicalOffset = HashMap<Int, NesControlFlowAnalyzer.Instruction>()
+        result.functions.forEach { function ->
+            function.instructions.forEach { instruction ->
+                val absolute = instruction.bank * 0x4000 + instruction.offset
+                val previous = byPhysicalOffset[absolute]
+                if (previous == null ||
+                    (instruction.address == 0xC001 && previous.address != 0xC001)
+                ) byPhysicalOffset[absolute] = instruction
+            }
+        }
+        file.bufferedWriter(Charsets.UTF_8).use { writer ->
+            writer.appendLine("; DecompileKIX · NES 6502 vector-led PRG disassembly")
+            writer.appendLine("; No linear sweep. Unknown bytes remain in prg-rom.bin as raw data.")
+            writer.append("; Reachable physical instruction starts: ").appendLine(byPhysicalOffset.size.toString())
+            result.entries.forEach { entry ->
+                writer.append("; VECTOR ").append(entry.name).append(" = $")
+                    .append(hex(entry.address.toLong(), 4)).append(" -> ")
+                val candidate = entry.candidates.firstOrNull()
+                if (candidate == null) writer.appendLine("unmapped")
+                else writer.append("bank").append(candidate.bank.toString())
+                    .append("+").appendLine(hex(candidate.offset.toLong(), 4))
+            }
+            var currentBank = -1
+            byPhysicalOffset.entries.sortedBy { it.key }.forEach { pair ->
+                val instruction = pair.value
+                val bank = pair.key / 0x4000
+                if (bank != currentBank) {
+                    currentBank = bank
+                    writer.newLine()
+                    writer.append("; ===== REACHABLE PRG BANK ").append(bank.toString()).appendLine(" =====")
+                }
+                val bytes = instruction.bytes.joinToString(" ") { hex(it.toLong(), 2) }.padEnd(8)
+                writer.append("bank").append(bank.toString().padStart(2, '0'))
+                    .append("+").append(hex(instruction.offset.toLong(), 4))
+                    .append("  ").append(bytes).append("  ")
+                    .append(instruction.mnemonic)
+                    .append(if (instruction.operand.isBlank()) "" else " " + instruction.operand)
+                    .append("  ; CPU=$").append(hex(instruction.address.toLong(), 4))
+                    .appendLine(" [REACHABLE_CODE]")
+            }
+        }
     }
 
     private fun hardwareRegisterName(address: Int): String? = when (address) {
