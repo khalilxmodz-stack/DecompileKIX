@@ -139,7 +139,7 @@ internal object NesPseudoCDecompiler {
 
 
 
-    /** Writes reachability-based C/ASM split by detected subroutine and PRG bank. */
+    /** Emits one shared C header and function-oriented C/ASM without next-line gotos. */
     fun generateControlFlow(
         result: NesControlFlowAnalyzer.Result,
         outputDirectory: File
@@ -147,39 +147,32 @@ internal object NesPseudoCDecompiler {
         val functionRoot = File(outputDirectory, "nes-functions")
         if (!functionRoot.exists() && !functionRoot.mkdirs()) error("Could not create NES function output directory.")
         val symbols = result.functions.associate { it.id to functionSymbol(it.id) }
-        val header = controlFlowHeader(result.functions, symbols)
-        val allC = buildString {
-            append(header)
+        val header = controlFlowHeader(result, symbols)
+        File(outputDirectory, "nes-pseudocode.h").writeText(header, Charsets.UTF_8)
+
+        val master = buildString {
+            appendLine("/* DecompileKIX · reachable NES pseudo-C; not original source recovery. */")
+            appendLine("#include \"nes-pseudocode.h\"")
+            appendLine()
             result.functions.forEach { append(renderFunction(it, result, symbols)) }
-            if (result.functions.isEmpty()) appendLine("/* No valid reachable function could be recovered from the supplied entry vectors. */")
+            if (result.functions.isEmpty()) appendLine("/* No reachable function was mapped from the cartridge vectors. */")
         }
-        File(outputDirectory, "nes-pseudocode.c").writeText(allC, Charsets.UTF_8)
+        File(outputDirectory, "nes-pseudocode.c").writeText(master, Charsets.UTF_8)
 
         val allAssembly = StringBuilder()
         result.functions.forEach { function ->
-            val stem = "function_" + function.id.lowercase(Locale.ROOT)
-            File(functionRoot, stem + ".c").writeText(header + renderFunction(function, result, symbols), Charsets.UTF_8)
-            val asmText = buildString {
-                appendLine("; DecompileKIX · reachable NES function " + function.id)
-                appendLine("; Start: 0x" + hex(function.startAddress, 4) + " · bank " + function.bank)
-                appendLine("; This is reachable code only; raw PRG listing remains available separately.")
-                appendLine()
-                function.instructions.forEach { instruction ->
-                    append("bank").append(instruction.bank.toString().padStart(2, '0'))
-                        .append("+").append(hex(instruction.offset, 4))
-                        .append("  0x").append(hex(instruction.address, 4)).append("  ")
-                        .append(instruction.bytes.joinToString(" ") { hex(it, 2) }.padEnd(8))
-                        .append("  ").append(instruction.mnemonic)
-                        .append(if (instruction.operand.isBlank()) "" else " " + instruction.operand)
-                        .appendLine()
-                }
-                if (function.endReasons.isNotEmpty()) appendLine("; End paths: " + function.endReasons.joinToString("; "))
-            }
-            File(functionRoot, stem + ".asm").writeText(asmText, Charsets.UTF_8)
-            allAssembly.appendLine(asmText.trimEnd()).appendLine()
+            val friendly = functionName(function, result)
+            val stem = safeFileName(friendly + "_" + function.id.lowercase(Locale.ROOT))
+            File(functionRoot, stem + ".c").writeText(
+                "#include \"../nes-pseudocode.h\"\n\n" + renderFunction(function, result, symbols),
+                Charsets.UTF_8
+            )
+            val asm = renderFunctionAssembly(function, friendly)
+            File(functionRoot, stem + ".asm").writeText(asm, Charsets.UTF_8)
+            allAssembly.appendLine(asm.trimEnd()).appendLine()
         }
         File(outputDirectory, "nes-reachable-assembly.asm").writeText(
-            "; DecompileKIX · reachable NES Assembly grouped by detected function\n\n" + allAssembly,
+            "; DecompileKIX · reachable NES Assembly grouped by function\n\n" + allAssembly,
             Charsets.UTF_8
         )
 
@@ -187,14 +180,15 @@ internal object NesPseudoCDecompiler {
             val bankFunctions = result.functions.filter { it.bank == bank }
             File(outputDirectory, "nes-pseudocode-bank-" + bank.toString().padStart(2, '0') + ".c")
                 .writeText(buildString {
-                    append(header)
+                    appendLine("#include \"nes-pseudocode.h\"")
+                    appendLine()
                     bankFunctions.forEach { append(renderFunction(it, result, symbols)) }
                 }, Charsets.UTF_8)
-            val bankAssembly = buildString {
-                appendLine("; DecompileKIX · reachable Assembly for PRG bank " + bank)
+            val bankAsm = buildString {
+                appendLine("; Reachable Assembly for physical PRG bank " + bank)
                 bankFunctions.forEach { function ->
                     appendLine()
-                    appendLine("; Function " + function.id)
+                    appendLine("; " + functionName(function, result) + " / " + function.id)
                     function.instructions.forEach { instruction ->
                         append("0x").append(hex(instruction.address, 4)).append("  ")
                             .append(instruction.bytes.joinToString(" ") { hex(it, 2) }.padEnd(8))
@@ -205,25 +199,27 @@ internal object NesPseudoCDecompiler {
                 }
             }
             File(outputDirectory, "nes-reachable-bank-" + bank.toString().padStart(2, '0') + ".asm")
-                .writeText(bankAssembly, Charsets.UTF_8)
+                .writeText(bankAsm, Charsets.UTF_8)
         }
 
         File(outputDirectory, "nes-pseudocode-index.txt").writeText(buildString {
-            appendLine("DecompileKIX · NES CONTROL-FLOW OUTPUT INDEX")
+            appendLine("DecompileKIX · NES STRUCTURED OUTPUT INDEX")
             appendLine("Detected functions: " + result.functions.size)
             appendLine("Call edges: " + result.callEdges.size)
             appendLine("Reachable instructions: " + result.functions.sumOf { it.instructions.size })
+            appendLine("Shared C helpers/declarations: nes-pseudocode.h")
             appendLine("Master C: nes-pseudocode.c")
             appendLine("Per-bank C: nes-pseudocode-bank-XX.c")
-            appendLine("Per-function files: nes-functions/function_bxx_xxxx.c and .asm")
-            appendLine("Reachable Assembly: nes-reachable-assembly.asm")
-            appendLine("Raw linear listing remains in nes-prg-disassembly.asm and nes-asm-parts/.")
-            appendLine("C output uses helper functions for CPU flags, memory, stack, ALU, and branch conditions.")
-            appendLine("This is not original source code and is not a standalone emulator.")
+            appendLine("Per-function C/ASM: nes-functions/")
+            appendLine("Hardware register aliases: nes-hardware-symbols.h")
+            appendLine("Raw linear reference: nes-pseudocode-linear.c")
+            appendLine("Non-sequential goto statements are kept only where the CFG requires them.")
+            appendLine("C uses actual 6502 arithmetic/flag expressions for supported instructions and external bus read/write functions.")
+            appendLine("The output remains a machine-code lift, not original game source or a complete NES emulator.")
         }, Charsets.UTF_8)
 
-        return "Found " + result.functions.size + " reachable function(s), " + result.callEdges.size +
-            " call edge(s), and generated bank/function C + Assembly files."
+        return "Generated " + result.functions.size + " named function(s), " + result.callEdges.size +
+            " call edge(s), shared C helpers, and per-bank/per-function Assembly."
     }
 
     private fun functionSymbol(id: String): String =
@@ -232,38 +228,167 @@ internal object NesPseudoCDecompiler {
     private fun labelSymbol(instruction: NesControlFlowAnalyzer.Instruction): String =
         "L_B" + instruction.bank.toString().padStart(2, '0') + "_" + hex(instruction.address, 4)
 
+    private fun safeFileName(value: String): String =
+        value.lowercase(Locale.ROOT).replace(Regex("[^a-z0-9_-]+"), "_").trim('_').take(100)
+
+    private fun functionName(
+        function: NesControlFlowAnalyzer.FunctionAnalysis,
+        result: NesControlFlowAnalyzer.Result
+    ): String {
+        val roots = function.roots.joinToString(" ").lowercase(Locale.ROOT)
+        if ("vector reset" in roots) return "reset"
+        if ("vector nmi" in roots) return "nmi_handler"
+        if ("vector irq/brk" in roots) return "irq_handler"
+        val instructionAddresses = function.instructions.map { it.address }.toSet()
+        val accesses = result.hardwareAccesses.filter {
+            it.bank == function.bank && it.instructionAddress in instructionAddresses
+        }
+        return when {
+            accesses.any { it.registerAddress == 0x4016 } -> "controller_io_" + hex(function.startAddress, 4)
+            accesses.any { it.registerAddress == 0x4014 } -> "oam_dma_" + hex(function.startAddress, 4)
+            accesses.any { it.registerAddress in 0x2000..0x2007 } -> "ppu_io_" + hex(function.startAddress, 4)
+            accesses.any { it.registerAddress in 0x4000..0x4017 } -> "apu_io_" + hex(function.startAddress, 4)
+            else -> "subroutine_" + function.id.lowercase(Locale.ROOT)
+        }
+    }
+
     private fun controlFlowHeader(
-        functions: List<NesControlFlowAnalyzer.FunctionAnalysis>,
+        result: NesControlFlowAnalyzer.Result,
         symbols: Map<String, String>
     ): String = buildString {
-        appendLine("/* DecompileKIX · reachable NES 6502 pseudo-C; not original source. */")
+        appendLine("#ifndef DECOMPILEKIX_NES_PSEUDOCODE_H")
+        appendLine("#define DECOMPILEKIX_NES_PSEUDOCODE_H")
         appendLine("#include <stdint.h>")
-        appendLine("typedef struct { uint8_t a, x, y, sp, p; uint16_t pc; } nes_cpu_t;")
-        appendLine("extern uint8_t nes_read8(nes_cpu_t *, uint16_t);")
-        appendLine("extern void nes_write8(nes_cpu_t *, uint16_t, uint8_t);")
-        appendLine("extern uint8_t nes_read_indirect_x(nes_cpu_t *, uint8_t);")
-        appendLine("extern uint8_t nes_read_indirect_y(nes_cpu_t *, uint8_t);")
-        appendLine("extern uint16_t nes_addr_indirect_x(nes_cpu_t *, uint8_t);")
-        appendLine("extern uint16_t nes_addr_indirect_y(nes_cpu_t *, uint8_t);")
-        appendLine("extern void nes_alu(nes_cpu_t *, const char *, uint8_t);")
-        appendLine("extern void nes_compare(nes_cpu_t *, const char *, uint8_t);")
-        appendLine("extern void nes_set_nz(nes_cpu_t *, uint8_t);")
-        appendLine("extern void nes_shift_a(nes_cpu_t *, const char *);")
-        appendLine("extern void nes_shift_mem(nes_cpu_t *, const char *, uint16_t);")
-        appendLine("extern void nes_rmw(nes_cpu_t *, const char *, uint16_t);")
-        appendLine("extern void nes_stack(nes_cpu_t *, const char *);")
-        appendLine("extern void nes_call(nes_cpu_t *, uint16_t);")
-        appendLine("extern void nes_jump_indirect(nes_cpu_t *, uint16_t);")
-        appendLine("extern int nes_branch_taken(nes_cpu_t *, const char *);")
-        appendLine("extern void nes_flag(nes_cpu_t *, const char *, int);")
-        appendLine("extern void nes_interrupt(nes_cpu_t *, const char *);")
-        appendLine("extern void nes_halt(nes_cpu_t *);")
-        appendLine("extern void nes_unofficial(nes_cpu_t *, const char *, uint8_t, uint16_t);")
+        appendLine("#include \"nes-hardware-symbols.h\"")
         appendLine()
-        functions.forEach { function ->
+        appendLine("typedef struct { uint8_t a, x, y, sp, p; uint16_t pc; } nes_cpu_t;")
+        appendLine("extern uint8_t nes_read8(nes_cpu_t *cpu, uint16_t address);")
+        appendLine("extern void nes_write8(nes_cpu_t *cpu, uint16_t address, uint8_t value);")
+        appendLine("extern void nes_unofficial(nes_cpu_t *cpu, const char *name, uint8_t opcode, uint16_t operand);")
+        appendLine()
+        appendLine("#define NES_FLAG_C 0x01u")
+        appendLine("#define NES_FLAG_Z 0x02u")
+        appendLine("#define NES_FLAG_I 0x04u")
+        appendLine("#define NES_FLAG_D 0x08u")
+        appendLine("#define NES_FLAG_V 0x40u")
+        appendLine("#define NES_FLAG_N 0x80u")
+        appendLine("#define NES_SHIFT_ASL 0")
+        appendLine("#define NES_SHIFT_LSR 1")
+        appendLine("#define NES_SHIFT_ROL 2")
+        appendLine("#define NES_SHIFT_ROR 3")
+        appendLine()
+        appendLine("static inline void nes_set_flag(nes_cpu_t *cpu, uint8_t mask, int enabled) {")
+        appendLine("    if (enabled) cpu->p = (uint8_t)(cpu->p | mask);")
+        appendLine("    else cpu->p = (uint8_t)(cpu->p & (uint8_t)~mask);")
+        appendLine("}")
+        appendLine("static inline void nes_set_nz(nes_cpu_t *cpu, uint8_t value) {")
+        appendLine("    nes_set_flag(cpu, NES_FLAG_Z, value == 0u);")
+        appendLine("    nes_set_flag(cpu, NES_FLAG_N, (value & 0x80u) != 0u);")
+        appendLine("}")
+        appendLine("static inline void nes_adc(nes_cpu_t *cpu, uint8_t value) {")
+        appendLine("    uint8_t old = cpu->a;")
+        appendLine("    uint16_t sum = (uint16_t)old + (uint16_t)value + ((cpu->p & NES_FLAG_C) ? 1u : 0u);")
+        appendLine("    uint8_t result = (uint8_t)sum;")
+        appendLine("    nes_set_flag(cpu, NES_FLAG_C, sum > 0xFFu);")
+        appendLine("    nes_set_flag(cpu, NES_FLAG_V, ((~(old ^ value) & (old ^ result)) & 0x80u) != 0u);")
+        appendLine("    cpu->a = result;")
+        appendLine("    nes_set_nz(cpu, result);")
+        appendLine("}")
+        appendLine("static inline void nes_sbc(nes_cpu_t *cpu, uint8_t value) {")
+        appendLine("    uint8_t old = cpu->a;")
+        appendLine("    uint16_t sum = (uint16_t)old + (uint16_t)(uint8_t)~value + ((cpu->p & NES_FLAG_C) ? 1u : 0u);")
+        appendLine("    uint8_t result = (uint8_t)sum;")
+        appendLine("    nes_set_flag(cpu, NES_FLAG_C, sum > 0xFFu);")
+        appendLine("    nes_set_flag(cpu, NES_FLAG_V, (((old ^ result) & (old ^ value)) & 0x80u) != 0u);")
+        appendLine("    cpu->a = result;")
+        appendLine("    nes_set_nz(cpu, result);")
+        appendLine("}")
+        appendLine("static inline void nes_compare(nes_cpu_t *cpu, uint8_t left, uint8_t right) {")
+        appendLine("    uint8_t result = (uint8_t)(left - right);")
+        appendLine("    nes_set_flag(cpu, NES_FLAG_C, left >= right);")
+        appendLine("    nes_set_nz(cpu, result);")
+        appendLine("}")
+        appendLine("static inline void nes_bit(nes_cpu_t *cpu, uint8_t value) {")
+        appendLine("    nes_set_flag(cpu, NES_FLAG_Z, (cpu->a & value) == 0u);")
+        appendLine("    nes_set_flag(cpu, NES_FLAG_N, (value & NES_FLAG_N) != 0u);")
+        appendLine("    nes_set_flag(cpu, NES_FLAG_V, (value & NES_FLAG_V) != 0u);")
+        appendLine("}")
+        appendLine("static inline uint8_t nes_shift_value(nes_cpu_t *cpu, int operation, uint8_t value) {")
+        appendLine("    uint8_t carryIn = (cpu->p & NES_FLAG_C) ? 1u : 0u;")
+        appendLine("    uint8_t result = value;")
+        appendLine("    switch (operation) {")
+        appendLine("        case NES_SHIFT_ASL: nes_set_flag(cpu, NES_FLAG_C, (value & 0x80u) != 0u); result = (uint8_t)(value << 1); break;")
+        appendLine("        case NES_SHIFT_LSR: nes_set_flag(cpu, NES_FLAG_C, (value & 0x01u) != 0u); result = (uint8_t)(value >> 1); break;")
+        appendLine("        case NES_SHIFT_ROL: nes_set_flag(cpu, NES_FLAG_C, (value & 0x80u) != 0u); result = (uint8_t)((value << 1) | carryIn); break;")
+        appendLine("        default: nes_set_flag(cpu, NES_FLAG_C, (value & 0x01u) != 0u); result = (uint8_t)((value >> 1) | (carryIn << 7)); break;")
+        appendLine("    }")
+        appendLine("    nes_set_nz(cpu, result);")
+        appendLine("    return result;")
+        appendLine("}")
+        appendLine("static inline void nes_shift_mem(nes_cpu_t *cpu, int operation, uint16_t address) {")
+        appendLine("    uint8_t value = nes_read8(cpu, address);")
+        appendLine("    nes_write8(cpu, address, nes_shift_value(cpu, operation, value));")
+        appendLine("}")
+        appendLine("static inline void nes_inc_mem(nes_cpu_t *cpu, uint16_t address, int delta) {")
+        appendLine("    uint8_t value = (uint8_t)(nes_read8(cpu, address) + delta);")
+        appendLine("    nes_write8(cpu, address, value);")
+        appendLine("    nes_set_nz(cpu, value);")
+        appendLine("}")
+        appendLine("static inline void nes_push8(nes_cpu_t *cpu, uint8_t value) {")
+        appendLine("    nes_write8(cpu, (uint16_t)(0x0100u | cpu->sp), value);")
+        appendLine("    cpu->sp--;")
+        appendLine("}")
+        appendLine("static inline uint8_t nes_pop8(nes_cpu_t *cpu) {")
+        appendLine("    cpu->sp++;")
+        appendLine("    return nes_read8(cpu, (uint16_t)(0x0100u | cpu->sp));")
+        appendLine("}")
+        appendLine("static inline uint16_t nes_addr_indirect_x(nes_cpu_t *cpu, uint8_t pointer) {")
+        appendLine("    uint8_t index = (uint8_t)(pointer + cpu->x);")
+        appendLine("    uint8_t low = nes_read8(cpu, index);")
+        appendLine("    uint8_t high = nes_read8(cpu, (uint8_t)(index + 1u));")
+        appendLine("    return (uint16_t)(low | ((uint16_t)high << 8));")
+        appendLine("}")
+        appendLine("static inline uint16_t nes_addr_indirect_y(nes_cpu_t *cpu, uint8_t pointer) {")
+        appendLine("    uint8_t low = nes_read8(cpu, pointer);")
+        appendLine("    uint8_t high = nes_read8(cpu, (uint8_t)(pointer + 1u));")
+        appendLine("    return (uint16_t)((low | ((uint16_t)high << 8)) + cpu->y);")
+        appendLine("}")
+        appendLine("static inline int nes_branch_taken(nes_cpu_t *cpu, const char *condition) {")
+        appendLine("    if (condition[1] == 'P') return (cpu->p & NES_FLAG_N) == 0u;")
+        appendLine("    if (condition[1] == 'M') return (cpu->p & NES_FLAG_N) != 0u;")
+        appendLine("    if (condition[1] == 'V' && condition[2] == 'C') return (cpu->p & NES_FLAG_V) == 0u;")
+        appendLine("    if (condition[1] == 'V' && condition[2] == 'S') return (cpu->p & NES_FLAG_V) != 0u;")
+        appendLine("    if (condition[1] == 'C' && condition[2] == 'C') return (cpu->p & NES_FLAG_C) == 0u;")
+        appendLine("    if (condition[1] == 'C' && condition[2] == 'S') return (cpu->p & NES_FLAG_C) != 0u;")
+        appendLine("    if (condition[1] == 'N') return (cpu->p & NES_FLAG_Z) == 0u;")
+        appendLine("    return (cpu->p & NES_FLAG_Z) != 0u;")
+        appendLine("}")
+        appendLine()
+        result.functions.forEach { function ->
             appendLine("void " + (symbols[function.id] ?: functionSymbol(function.id)) + "(nes_cpu_t *cpu);")
         }
         appendLine()
+        appendLine("#endif /* DECOMPILEKIX_NES_PSEUDOCODE_H */")
+    }
+
+    private fun renderFunctionAssembly(
+        function: NesControlFlowAnalyzer.FunctionAnalysis,
+        friendlyName: String
+    ): String = buildString {
+        appendLine("; DecompileKIX · reachable NES function " + friendlyName)
+        appendLine("; Start: 0x" + hex(function.startAddress, 4) + " · physical bank " + function.bank)
+        appendLine("; Mapper bank state is tracked; see nes-bank-switches.txt.")
+        appendLine()
+        function.instructions.forEach { instruction ->
+            append("bank").append(instruction.bank.toString().padStart(2, '0'))
+                .append("+").append(hex(instruction.offset, 4))
+                .append("  0x").append(hex(instruction.address, 4)).append("  ")
+                .append(instruction.bytes.joinToString(" ") { hex(it, 2) }.padEnd(8))
+                .append("  ").append(instruction.mnemonic)
+                .append(if (instruction.operand.isBlank()) "" else " " + instruction.operand)
+                .appendLine()
+        }
+        if (function.endReasons.isNotEmpty()) appendLine("; End paths: " + function.endReasons.joinToString("; "))
     }
 
     private fun renderFunction(
@@ -272,9 +397,30 @@ internal object NesPseudoCDecompiler {
         symbols: Map<String, String>
     ): String = buildString {
         val instructions = function.instructions
-        appendLine("/* Function " + function.id + " · entry 0x" + hex(function.startAddress, 4) +
-            " · PRG bank " + function.bank + " */")
-        appendLine("void " + functionSymbol(function.id) + "(nes_cpu_t *cpu) {")
+        val symbol = symbols[function.id] ?: functionSymbol(function.id)
+
+        fun local(address: Int?, sourceBank: Int): NesControlFlowAnalyzer.Instruction? {
+            if (address == null) return null
+            val candidates = instructions.filter { it.address == (address and 0xFFFF) }
+            return candidates.firstOrNull { it.bank == sourceBank } ?: candidates.singleOrNull()
+        }
+
+        fun sequential(from: NesControlFlowAnalyzer.Instruction, to: NesControlFlowAnalyzer.Instruction?): Boolean =
+            to != null && from.bank == to.bank &&
+                from.offset + from.bytes.size == to.offset && from.fallthrough == to.address
+
+        fun targets(kind: String, instruction: NesControlFlowAnalyzer.Instruction): List<NesControlFlowAnalyzer.Instruction> =
+            result.flowEdges.filter {
+                it.functionId == function.id && it.fromBank == instruction.bank &&
+                    it.fromAddress == instruction.address && it.kind == kind &&
+                    it.toBank != null && it.toAddress != null
+            }.mapNotNull { edge ->
+                instructions.firstOrNull { it.bank == edge.toBank && it.address == edge.toAddress }
+            }.distinctBy { it.key }
+
+        appendLine("/* " + functionName(function, result) + " · " + function.id +
+            " · entry 0x" + hex(function.startAddress, 4) + " */")
+        appendLine("void " + symbol + "(nes_cpu_t *cpu) {")
         if (instructions.isEmpty()) {
             appendLine("    return;")
             appendLine("}")
@@ -282,58 +428,51 @@ internal object NesPseudoCDecompiler {
             return@buildString
         }
 
-        fun findLocal(address: Int?, sourceBank: Int): NesControlFlowAnalyzer.Instruction? {
-            if (address == null) return null
-            val candidates = instructions.filter { it.address == (address and 0xFFFF) }
-            return candidates.firstOrNull { it.bank == sourceBank }
-                ?: candidates.firstOrNull { it.bank == result.fixedBank }
-                ?: candidates.singleOrNull()
-        }
-
+        var lastEndsWithReturn = false
         instructions.forEach { instruction ->
-            appendLine(labelSymbol(instruction) + ":")
+            val isBlock = function.blocks.any { it.bank == instruction.bank && it.address == instruction.address } ||
+                instruction.address == function.startAddress && instruction.bank == function.bank
+            if (isBlock) appendLine(labelSymbol(instruction) + ":")
             append("    /* 0x").append(hex(instruction.address, 4)).append("  ")
                 .append(instruction.bytes.joinToString(" ") { hex(it, 2) })
                 .append("  ").append(instruction.mnemonic)
                 .append(if (instruction.operand.isBlank()) "" else " " + instruction.operand)
                 .appendLine(" */")
-            val next = findLocal(instruction.fallthrough, instruction.bank)
 
+            val next = local(instruction.fallthrough, instruction.bank)
             when {
                 instruction.mnemonic in setOf("BPL", "BMI", "BVC", "BVS", "BCC", "BCS", "BNE", "BEQ") -> {
-                    val takenEdges = result.flowEdges.filter {
-                        it.functionId == function.id && it.fromBank == instruction.bank &&
-                            it.fromAddress == instruction.address && it.kind == "BRANCH_TAKEN"
-                    }.distinctBy { it.toBank.toString() + ":" + it.toAddress.toString() }
-                    val notTakenEdges = result.flowEdges.filter {
-                        it.functionId == function.id && it.fromBank == instruction.bank &&
-                            it.fromAddress == instruction.address && it.kind == "BRANCH_NOT_TAKEN"
-                    }.distinctBy { it.toBank.toString() + ":" + it.toAddress.toString() }
-                    val taken = if (takenEdges.size == 1) instructions.firstOrNull {
-                        it.bank == takenEdges[0].toBank && it.address == takenEdges[0].toAddress
-                    } else null
-                    val notTaken = if (notTakenEdges.size == 1) instructions.firstOrNull {
-                        it.bank == notTakenEdges[0].toBank && it.address == notTakenEdges[0].toAddress
-                    } else null
-
-                    if (taken != null && notTaken != null) {
-                        appendLine("    if (nes_branch_taken(cpu, \"" + instruction.mnemonic + "\")) goto " +
-                            labelSymbol(taken) + "; else goto " + labelSymbol(notTaken) + ";")
+                    val taken = targets("BRANCH_TAKEN", instruction).singleOrNull()
+                    val notTaken = targets("BRANCH_NOT_TAKEN", instruction).singleOrNull()
+                    if (instruction.target == instruction.fallthrough) {
+                        lastEndsWithReturn = false
+                    } else if (taken != null && sequential(instruction, notTaken)) {
+                        appendLine("    if (nes_branch_taken(cpu, \"" + instruction.mnemonic + "\")) goto " + labelSymbol(taken) + ";")
+                        lastEndsWithReturn = false
+                    } else if (taken != null && notTaken != null) {
+                        appendLine("    if (nes_branch_taken(cpu, \"" + instruction.mnemonic + "\")) goto " + labelSymbol(taken) + ";")
+                        if (!sequential(instruction, notTaken)) appendLine("    goto " + labelSymbol(notTaken) + ";")
+                        lastEndsWithReturn = false
                     } else if (taken != null) {
                         appendLine("    if (nes_branch_taken(cpu, \"" + instruction.mnemonic + "\")) goto " + labelSymbol(taken) + ";")
-                        appendLine("    cpu->pc = (uint16_t)0x" + hex(instruction.fallthrough ?: 0, 4) + ";")
-                        appendLine("    return;")
+                        if (!sequential(instruction, next)) {
+                            appendLine("    cpu->pc = (uint16_t)0x" + hex(instruction.fallthrough ?: 0, 4) + ";")
+                            appendLine("    return;")
+                            lastEndsWithReturn = true
+                        } else lastEndsWithReturn = false
                     } else if (notTaken != null) {
                         appendLine("    if (nes_branch_taken(cpu, \"" + instruction.mnemonic + "\")) {")
                         appendLine("        cpu->pc = (uint16_t)0x" + hex(instruction.target ?: 0, 4) + ";")
                         appendLine("        return;")
                         appendLine("    }")
-                        appendLine("    goto " + labelSymbol(notTaken) + ";")
+                        if (!sequential(instruction, notTaken)) appendLine("    goto " + labelSymbol(notTaken) + ";")
+                        lastEndsWithReturn = false
                     } else {
                         appendLine("    cpu->pc = nes_branch_taken(cpu, \"" + instruction.mnemonic +
                             "\") ? (uint16_t)0x" + hex(instruction.target ?: 0, 4) +
                             " : (uint16_t)0x" + hex(instruction.fallthrough ?: 0, 4) + ";")
                         appendLine("    return;")
+                        lastEndsWithReturn = true
                     }
                 }
                 instruction.mnemonic == "JSR" -> {
@@ -341,50 +480,38 @@ internal object NesPseudoCDecompiler {
                         it.callerId == function.id && it.fromBank == instruction.bank &&
                             it.fromAddress == instruction.address && it.targetAddress == instruction.target
                     }.distinctBy { it.calleeId }
-                    appendLine("    nes_call(cpu, (uint16_t)0x" + hex(instruction.target ?: 0, 4) + ");")
                     if (callees.size == 1 && symbols.containsKey(callees[0].calleeId)) {
                         appendLine("    " + symbols.getValue(callees[0].calleeId) + "(cpu);")
-                    } else if (callees.isNotEmpty()) {
-                        appendLine("    /* Bank selection is ambiguous; candidate callees: " +
-                            callees.joinToString { it.calleeId } + " */")
                     } else {
-                        appendLine("    /* Callee body was not mapped into scanned PRG. */")
+                        appendLine("    /* unresolved JSR target 0x" + hex(instruction.target ?: 0, 4) +
+                            (if (callees.isNotEmpty()) ": " + callees.joinToString { it.calleeId } else "") + " */")
                     }
-                    if (next != null) appendLine("    goto " + labelSymbol(next) + ";")
-                    else {
-                        appendLine("    cpu->pc = (uint16_t)0x" + hex(instruction.fallthrough ?: 0, 4) + ";")
-                        appendLine("    return;")
-                    }
-                }
-                instruction.mnemonic == "JMP" && instruction.mode == "ind" -> {
-                    appendLine("    nes_jump_indirect(cpu, (uint16_t)0x" + hex(instruction.target ?: 0, 4) + ");")
-                    appendLine("    return;")
+                    if (!sequential(instruction, next)) {
+                        if (next != null) appendLine("    goto " + labelSymbol(next) + ";")
+                        else {
+                            appendLine("    cpu->pc = (uint16_t)0x" + hex(instruction.fallthrough ?: 0, 4) + ";")
+                            appendLine("    return;")
+                            lastEndsWithReturn = true
+                        }
+                    } else lastEndsWithReturn = false
                 }
                 instruction.mnemonic == "JMP" -> {
-                    val jumps = result.flowEdges.filter {
-                        it.functionId == function.id && it.fromBank == instruction.bank &&
-                            it.fromAddress == instruction.address && it.kind == "JUMP"
-                    }.distinctBy { it.toBank.toString() + ":" + it.toAddress.toString() }
-                    val destination = if (jumps.size == 1) instructions.firstOrNull {
-                        it.bank == jumps[0].toBank && it.address == jumps[0].toAddress
-                    } else null
-                    if (destination != null) appendLine("    goto " + labelSymbol(destination) + ";")
-                    else {
+                    val destinations = targets("JUMP", instruction) +
+                        targets("INDIRECT_JUMP", instruction) + targets("RTS_COMPUTED_JUMP", instruction)
+                    val destination = destinations.distinctBy { it.key }.singleOrNull()
+                    if (destination != null) {
+                        if (!sequential(instruction, destination)) appendLine("    goto " + labelSymbol(destination) + ";")
+                        lastEndsWithReturn = false
+                    } else {
                         appendLine("    cpu->pc = (uint16_t)0x" + hex(instruction.target ?: 0, 4) + ";")
                         appendLine("    return;")
+                        lastEndsWithReturn = true
                     }
                 }
-                instruction.mnemonic == "RTS" || instruction.mnemonic == "RTI" -> {
-                    appendLine("    nes_stack(cpu, \"" + instruction.mnemonic + "\");")
+                instruction.mnemonic == "RTS" || instruction.mnemonic == "RTI" ||
+                    instruction.mnemonic == "BRK" || instruction.mnemonic == "KIL" -> {
                     appendLine("    return;")
-                }
-                instruction.mnemonic == "BRK" -> {
-                    appendLine("    nes_interrupt(cpu, \"BRK\");")
-                    appendLine("    return;")
-                }
-                instruction.mnemonic == "KIL" -> {
-                    appendLine("    nes_halt(cpu);")
-                    appendLine("    return;")
+                    lastEndsWithReturn = true
                 }
                 else -> {
                     val row = Row(
@@ -397,17 +524,42 @@ internal object NesPseudoCDecompiler {
                         mode = instruction.mode
                     )
                     append("    ").appendLine(translate(row))
-                    if (next != null) appendLine("    goto " + labelSymbol(next) + ";")
-                    else {
-                        appendLine("    cpu->pc = (uint16_t)0x" + hex(instruction.fallthrough ?: 0, 4) + ";")
-                        appendLine("    return;")
-                    }
+                    if (!sequential(instruction, next)) {
+                        if (next != null) appendLine("    goto " + labelSymbol(next) + ";")
+                        else {
+                            appendLine("    cpu->pc = (uint16_t)0x" + hex(instruction.fallthrough ?: 0, 4) + ";")
+                            appendLine("    return;")
+                            lastEndsWithReturn = true
+                        }
+                    } else lastEndsWithReturn = false
                 }
             }
         }
-        appendLine("    return;")
+        if (!lastEndsWithReturn) appendLine("    return;")
         appendLine("}")
         appendLine()
+    }
+
+    private fun hardwareSymbol(address: Int): String? = when (address) {
+        0x2000 -> "NES_PPUCTRL"
+        0x2001 -> "NES_PPUMASK"
+        0x2002 -> "NES_PPUSTATUS"
+        0x2003 -> "NES_OAMADDR"
+        0x2004 -> "NES_OAMDATA"
+        0x2005 -> "NES_PPUSCROLL"
+        0x2006 -> "NES_PPUADDR"
+        0x2007 -> "NES_PPUDATA"
+        0x4014 -> "NES_OAM_DMA"
+        0x4015 -> "NES_APU_STATUS"
+        0x4016 -> "NES_CONTROLLER_1"
+        0x4017 -> "NES_APU_FRAME_COUNTER"
+        else -> null
+    }
+
+    private fun cAddress(address: Int, width: Int = 4): String {
+        hardwareSymbol(address)?.let { return it }
+        return if (address in 0x0000..0x07FF) "NES_RAM_" + hex(address, 4)
+        else "0x" + hex(address, width) + "u"
     }
 
     private fun translate(row: Row): String {
@@ -415,7 +567,7 @@ internal object NesPseudoCDecompiler {
         val op = row.operand
         val value = valueExpression(row.mode, op)
         val address = addressExpression(row.mode, op)
-        val target = "0x${hex(operandValue(op).toLong(), 4)}"
+        val target = "0x${hex(operandValue(op).toLong(), 4)}u"
         return when (m) {
             "LDA" -> "cpu->a = $value; nes_set_nz(cpu, cpu->a);"
             "LDX" -> "cpu->x = $value; nes_set_nz(cpu, cpu->x);"
@@ -423,43 +575,47 @@ internal object NesPseudoCDecompiler {
             "STA" -> "nes_write8(cpu, $address, cpu->a);"
             "STX" -> "nes_write8(cpu, $address, cpu->x);"
             "STY" -> "nes_write8(cpu, $address, cpu->y);"
-            "ADC", "SBC", "AND", "ORA", "EOR", "BIT" -> "nes_alu(cpu, \"$m\", $value);"
-            "CMP", "CPX", "CPY" -> "nes_compare(cpu, \"$m\", $value);"
-            "INC", "DEC" -> "nes_rmw(cpu, \"$m\", $address);"
-            "ASL", "LSR", "ROL", "ROR" ->
-                if (row.mode == "acc") "nes_shift_a(cpu, \"$m\");" else "nes_shift_mem(cpu, \"$m\", $address);"
-            "JMP" -> if (row.mode == "ind") "nes_jump_indirect(cpu, (uint16_t)$target); return;"
-                else "cpu->pc = (uint16_t)$target; return;"
-            "JSR" -> "nes_call(cpu, (uint16_t)$target);"
-            "RTS" -> "nes_stack(cpu, \"RTS\"); return;"
-            "RTI" -> "nes_stack(cpu, \"RTI\"); return;"
-            "PHA", "PHP", "PLA", "PLP" -> "nes_stack(cpu, \"$m\");"
+            "ADC" -> "nes_adc(cpu, $value);"
+            "SBC" -> "nes_sbc(cpu, $value);"
+            "AND" -> "cpu->a = (uint8_t)(cpu->a & $value); nes_set_nz(cpu, cpu->a);"
+            "ORA" -> "cpu->a = (uint8_t)(cpu->a | $value); nes_set_nz(cpu, cpu->a);"
+            "EOR" -> "cpu->a = (uint8_t)(cpu->a ^ $value); nes_set_nz(cpu, cpu->a);"
+            "BIT" -> "nes_bit(cpu, $value);"
+            "CMP" -> "nes_compare(cpu, cpu->a, $value);"
+            "CPX" -> "nes_compare(cpu, cpu->x, $value);"
+            "CPY" -> "nes_compare(cpu, cpu->y, $value);"
+            "INC" -> "nes_inc_mem(cpu, $address, 1);"
+            "DEC" -> "nes_inc_mem(cpu, $address, -1);"
+            "ASL" -> if (row.mode == "acc") "cpu->a = nes_shift_value(cpu, NES_SHIFT_ASL, cpu->a);" else "nes_shift_mem(cpu, NES_SHIFT_ASL, $address);"
+            "LSR" -> if (row.mode == "acc") "cpu->a = nes_shift_value(cpu, NES_SHIFT_LSR, cpu->a);" else "nes_shift_mem(cpu, NES_SHIFT_LSR, $address);"
+            "ROL" -> if (row.mode == "acc") "cpu->a = nes_shift_value(cpu, NES_SHIFT_ROL, cpu->a);" else "nes_shift_mem(cpu, NES_SHIFT_ROL, $address);"
+            "ROR" -> if (row.mode == "acc") "cpu->a = nes_shift_value(cpu, NES_SHIFT_ROR, cpu->a);" else "nes_shift_mem(cpu, NES_SHIFT_ROR, $address);"
+            "PHA" -> "nes_push8(cpu, cpu->a);"
+            "PHP" -> "nes_push8(cpu, (uint8_t)(cpu->p | 0x30u));"
+            "PLA" -> "cpu->a = nes_pop8(cpu); nes_set_nz(cpu, cpu->a);"
+            "PLP" -> "cpu->p = (uint8_t)((nes_pop8(cpu) & 0xCFu) | 0x20u);"
             "TAX" -> "cpu->x = cpu->a; nes_set_nz(cpu, cpu->x);"
             "TAY" -> "cpu->y = cpu->a; nes_set_nz(cpu, cpu->y);"
             "TXA" -> "cpu->a = cpu->x; nes_set_nz(cpu, cpu->a);"
             "TYA" -> "cpu->a = cpu->y; nes_set_nz(cpu, cpu->a);"
             "TSX" -> "cpu->x = cpu->sp; nes_set_nz(cpu, cpu->x);"
             "TXS" -> "cpu->sp = cpu->x;"
-            "INX" -> "cpu->x = (uint8_t)(cpu->x + 1); nes_set_nz(cpu, cpu->x);"
-            "INY" -> "cpu->y = (uint8_t)(cpu->y + 1); nes_set_nz(cpu, cpu->y);"
-            "DEX" -> "cpu->x = (uint8_t)(cpu->x - 1); nes_set_nz(cpu, cpu->x);"
-            "DEY" -> "cpu->y = (uint8_t)(cpu->y - 1); nes_set_nz(cpu, cpu->y);"
-            "CLC" -> "nes_flag(cpu, \"C\", 0);"
-            "SEC" -> "nes_flag(cpu, \"C\", 1);"
-            "CLI" -> "nes_flag(cpu, \"I\", 0);"
-            "SEI" -> "nes_flag(cpu, \"I\", 1);"
-            "CLV" -> "nes_flag(cpu, \"V\", 0);"
-            "CLD" -> "nes_flag(cpu, \"D\", 0);"
-            "SED" -> "nes_flag(cpu, \"D\", 1);"
-            "BPL", "BMI", "BVC", "BVS", "BCC", "BCS", "BNE", "BEQ" ->
-                "nes_branch(cpu, \"$m\", (uint16_t)$target, (uint16_t)0x${hex((row.address + row.bytes.size) and 0xFFFF, 4)}); return;"
-            "BRK" -> "nes_interrupt(cpu, \"BRK\"); return;"
+            "INX" -> "cpu->x = (uint8_t)(cpu->x + 1u); nes_set_nz(cpu, cpu->x);"
+            "INY" -> "cpu->y = (uint8_t)(cpu->y + 1u); nes_set_nz(cpu, cpu->y);"
+            "DEX" -> "cpu->x = (uint8_t)(cpu->x - 1u); nes_set_nz(cpu, cpu->x);"
+            "DEY" -> "cpu->y = (uint8_t)(cpu->y - 1u); nes_set_nz(cpu, cpu->y);"
+            "CLC" -> "nes_set_flag(cpu, NES_FLAG_C, 0);"
+            "SEC" -> "nes_set_flag(cpu, NES_FLAG_C, 1);"
+            "CLI" -> "nes_set_flag(cpu, NES_FLAG_I, 0);"
+            "SEI" -> "nes_set_flag(cpu, NES_FLAG_I, 1);"
+            "CLV" -> "nes_set_flag(cpu, NES_FLAG_V, 0);"
+            "CLD" -> "nes_set_flag(cpu, NES_FLAG_D, 0);"
+            "SED" -> "nes_set_flag(cpu, NES_FLAG_D, 1);"
             "NOP" -> "/* no operation */"
-            "KIL" -> "nes_halt(cpu); return;"
             "SLO", "RLA", "SRE", "RRA", "SAX", "ANC", "ALR", "ARR", "XAA",
             "AHX", "TAS", "SHY", "SHX", "LAX", "LAS", "DCP", "AXS", "ISC" ->
                 "nes_unofficial(cpu, \"$m\", 0x${hex(row.bytes[0].toLong(), 2)}, (uint16_t)$target);"
-            else -> "nes_unofficial(cpu, \"$m\", 0x${hex(row.bytes[0].toLong(), 2)}, (uint16_t)$target);"
+            else -> "/* Assembly-only: $m ${row.operand} */"
         }
     }
 
@@ -477,14 +633,13 @@ internal object NesPseudoCDecompiler {
     private fun addressExpression(mode: String, operand: String): String {
         val value = operandValue(operand)
         val width = if (mode.startsWith("zp") || mode == "indx" || mode == "indy") 2 else 4
-        val literal = "0x${hex(value.toLong(), width)}"
+        val literal = cAddress(value, width)
         return when (mode) {
-            "zp" -> literal
-            "zpx" -> "(uint8_t)($literal + cpu->x)"
-            "zpy" -> "(uint8_t)($literal + cpu->y)"
-            "abs" -> literal
-            "abx" -> "(uint16_t)($literal + cpu->x)"
-            "aby" -> "(uint16_t)($literal + cpu->y)"
+            "zp", "abs" -> literal
+            "zpx" -> "(uint8_t)(" + literal + " + cpu->x)"
+            "zpy" -> "(uint8_t)(" + literal + " + cpu->y)"
+            "abx" -> "(uint16_t)(" + literal + " + cpu->x)"
+            "aby" -> "(uint16_t)(" + literal + " + cpu->y)"
             "indx" -> "nes_addr_indirect_x(cpu, (uint8_t)$literal)"
             "indy" -> "nes_addr_indirect_y(cpu, (uint8_t)$literal)"
             else -> literal
