@@ -362,7 +362,7 @@ private fun DecompileKixApp(
             analysisMessage = "Scanning VIF MPG uploads and extracting VU microprograms..."
             try {
                 val resultMessage = withContext(Dispatchers.IO) {
-                    val inputFile = File(project.folderPath, "input").listFiles()?.firstOrNull { it.isFile }
+                    val inputFile = projectInputFile(project)
                     if (inputFile == null) "Analysis failed: the imported input file is missing."
                     else {
                         val outputRoot = File(project.folderPath, "output")
@@ -401,8 +401,7 @@ private fun DecompileKixApp(
             analysisMessage = "Capstone is mapping executable ELF segments..."
             try {
                 val resultMessage = withContext(Dispatchers.IO) {
-                    val inputFile = File(project.folderPath, "input")
-                        .listFiles()?.firstOrNull { it.isFile }
+                    val inputFile = projectInputFile(project)
                     if (inputFile == null) {
                         "Analysis failed: the imported input file is missing."
                     } else {
