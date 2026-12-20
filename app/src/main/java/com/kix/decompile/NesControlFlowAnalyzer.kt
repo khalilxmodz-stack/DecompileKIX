@@ -426,7 +426,12 @@ internal object NesControlFlowAnalyzer {
         ): MapperState {
             if (address == null || address !in 0x8000..0xFFFF) return mapperState
             return when (mapper) {
-                2 -> mapperState.copy(uxromBank = value?.let { Math.floorMod(it, bankCount.coerceAtLeast(1)) })
+                2 -> mapperState.copy(uxromBank = value?.let {
+                    val count = bankCount.coerceAtLeast(1)
+                    val mask = Integer.highestOneBit(count - 1).let { highest -> if (highest == 0) 0 else (highest shl 1) - 1 }
+                    val selected = it and mask
+                    if (selected < count) selected else null
+                })
                 1 -> {
                     if (value == null) {
                         mapperState.copy(mmc1Shift = null)
@@ -493,7 +498,8 @@ internal object NesControlFlowAnalyzer {
                     instruction.bank, instruction.address, base, instruction.mnemonic, access
                 ))
             }
-            if (base >= 0x8000 && instruction.mnemonic !in setOf("JMP", "JSR")) {
+            if (base >= 0x8000 && instruction.mnemonic !in setOf("JMP", "JSR") &&
+                instruction.mnemonic !in storeMnemonics && instruction.mnemonic !in rmwMnemonics) {
                 val mapped = mapAddress(base, state.mapper) ?: return
                 val indexed = instruction.mode in setOf("abx", "aby", "indx", "indy")
                 dataReferences.add(DataReference(
