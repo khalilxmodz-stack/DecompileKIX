@@ -183,6 +183,7 @@ internal object NesControlFlowAnalyzer {
         val tasks = ArrayDeque<FunctionTask>()
         val queuedTasks = HashSet<FunctionTask>()
         fun enqueueTask(task: FunctionTask) {
+            if (works[task.functionId]?.visited?.contains(task.state) == true) return
             if (queuedTasks.add(task)) tasks.addLast(task)
         }
         val callEdges = LinkedHashSet<CallEdge>()
