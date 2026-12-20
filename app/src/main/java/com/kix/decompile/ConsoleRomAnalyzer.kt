@@ -72,6 +72,17 @@ internal object ConsoleRomAnalyzer {
         }.getOrDefault(false)
     }
 
+    fun supportsPsxExecutable(file: File): Boolean {
+        if (!file.isFile || file.length() < PSX_HEADER) return false
+        return runCatching {
+            RandomAccessFile(file, "r").use { raf ->
+                val signature = ByteArray(8)
+                raf.readFully(signature)
+                signature.toString(Charsets.US_ASCII).startsWith("PS-X EXE")
+            }
+        }.getOrDefault(false)
+    }
+
     fun analyze(
         input: File,
         output: File,
