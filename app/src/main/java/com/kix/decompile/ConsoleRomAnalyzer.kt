@@ -191,7 +191,7 @@ internal object ConsoleRomAnalyzer {
                 ", IRQ=0x" + hex(u16(vectorBytes, 4).toLong(), 4)
         } else "unavailable"
         val controlFlow = NesControlFlowAnalyzer.analyze(rom, mapper, vectorBytes, prgSize > count)
-        NesControlFlowAnalyzer.writeReports(controlFlow, out)
+        NesControlFlowAnalyzer.writeReports(controlFlow, out, rom)
         val controlFlowCMessage = NesPseudoCDecompiler.generateControlFlow(controlFlow, out)
         val mirror = when { (f6 and 8) != 0 -> "Four-screen"; (f6 and 1) != 0 -> "Vertical"; else -> "Horizontal" }
         val trailing = raf.length() - prgOffset - prgSize - chrSize
