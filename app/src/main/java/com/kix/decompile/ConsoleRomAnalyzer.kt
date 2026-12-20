@@ -150,17 +150,30 @@ internal object ConsoleRomAnalyzer {
             "NES PRG-ROM size from header exceeds file bounds."
         }
         require(chrSize <= raf.length() - prgOffset - prgSize) { "NES CHR-ROM size from header exceeds file bounds." }
-        val trainer = if (trainerFlag) File(out, "trainer.bin").also {
-            if (!it.isFile || it.length() != trainerSize) copyRange(raf, HEADER.toLong(), trainerSize, it)
-        } else null
+        val trainer = if (trainerFlag) File(out, "trainer.bin") else null
         val prg = File(out, "prg-rom.bin")
-        if (!prg.isFile || prg.length() != prgSize) {
-            onProgress?.invoke("Extracting PRG-ROM", 1, 5)
+        val chr = if (chrSize > 0) File(out, "chr-rom.bin") else null
+        val sourceStamp = input.canonicalPath + "|" + input.length() + "|" + input.lastModified() +
+            "|" + prgOffset + "|" + prgSize + "|" + chrSize
+        val sourceManifest = File(out, "nes-source-cache.meta")
+        val allExtractedFilesPresent = prg.isFile && prg.length() == prgSize &&
+            (!trainerFlag || (trainer?.isFile == true && trainer.length() == trainerSize)) &&
+            (chrSize == 0L || (chr?.isFile == true && chr.length() == chrSize))
+        val canReuseExtractedFiles = allExtractedFilesPresent &&
+            runCatching { sourceManifest.readText(Charsets.UTF_8) == sourceStamp }.getOrDefault(false)
+        if (!canReuseExtractedFiles) {
+            sourceManifest.delete()
+            onProgress?.invoke("Extracting cartridge data", 1, 5)
+            if (trainerFlag && trainer != null) copyRange(raf, HEADER.toLong(), trainerSize, trainer)
             copyRange(raf, prgOffset, prgSize, prg)
+            if (chrSize > 0 && chr != null) copyRange(raf, prgOffset + prgSize, chrSize, chr)
+            val tempManifest = File(out, sourceManifest.name + ".tmp")
+            tempManifest.writeText(sourceStamp, Charsets.UTF_8)
+            if (!tempManifest.renameTo(sourceManifest)) {
+                tempManifest.delete()
+                error("Could not save the NES extraction cache marker.")
+            }
         }
-        val chr = if (chrSize > 0) File(out, "chr-rom.bin").also {
-            if (!it.isFile || it.length() != chrSize) copyRange(raf, prgOffset + prgSize, chrSize, it)
-        } else null
 
         val count = minOf(prgSize, MAX_ASM.toLong()).toInt()
         val rom = ByteArray(count); raf.seek(prgOffset); raf.readFully(rom)
