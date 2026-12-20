@@ -773,7 +773,7 @@ private fun ProjectDetails(
         if (canAnalyzeConsole) {
             EngineActionCard(
                 title = "NES / PS1 · Console analyzer",
-                description = "Analyze NES iNES / NES 2.0 headers and mappers, extract trainer/PRG/CHR, or parse PS-X EXE and disassemble the R3000A text segment.",
+                description = "Analyze NES Mapper banks, follow PRG bank writes, indirect jumps and RTS trampolines, map code/data candidates, label PPU/APU registers, and inspect PS-X EXE files.",
                 buttonText = "Analyze console ROM / EXE",
                 busyText = "Analyzing console file...",
                 busy = isDecompiling,
