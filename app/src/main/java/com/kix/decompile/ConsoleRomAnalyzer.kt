@@ -196,11 +196,15 @@ internal object ConsoleRomAnalyzer {
         } else "unavailable"
         val checkpointFile = File(out, "nes-analysis-checkpoint.bin")
         val cachedFlow = loadNesCheckpoint(checkpointFile, input, mapper, count)
+        var lastProgressMarker = 0
         val controlFlow = cachedFlow ?: NesControlFlowAnalyzer.analyze(
             rom, mapper, vectorBytes, prgSize > count
         ) { stage, current, total ->
             onProgress?.invoke(stage, current, total)
-            if (current > 0 && current % 12000 == 0) writeProgressMarker(out, stage, current, total)
+            if (current - lastProgressMarker >= 12000) {
+                lastProgressMarker = current
+                writeProgressMarker(out, stage, current, total)
+            }
         }.also { result -> saveNesCheckpoint(checkpointFile, input, mapper, count, result) }
         if (cachedFlow != null) onProgress?.invoke("Resuming from saved control-flow checkpoint", 1, 1)
         cleanupLegacyNesOutputs(out)
