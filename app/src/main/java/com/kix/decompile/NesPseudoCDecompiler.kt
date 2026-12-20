@@ -212,7 +212,7 @@ internal object NesPseudoCDecompiler {
             appendLine("Per-bank C: nes-pseudocode-bank-XX.c")
             appendLine("Per-function C/ASM: nes-functions/")
             appendLine("Hardware register aliases: nes-hardware-symbols.h")
-            appendLine("Raw linear reference: nes-pseudocode-linear.c")
+            appendLine("Primary Assembly is vector-led; unreached bytes are kept in prg-rom.bin.")
             appendLine("Non-sequential goto statements are kept only where the CFG requires them.")
             appendLine("C uses actual 6502 arithmetic/flag expressions for supported instructions and external bus read/write functions.")
             appendLine("The output remains a machine-code lift, not original game source or a complete NES emulator.")
