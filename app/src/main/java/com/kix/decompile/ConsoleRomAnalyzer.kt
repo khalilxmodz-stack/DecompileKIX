@@ -190,6 +190,7 @@ internal object ConsoleRomAnalyzer {
             if (current > 0 && current % 12000 == 0) writeProgressMarker(out, stage, current, total)
         }.also { result -> saveNesCheckpoint(checkpointFile, input, mapper, count, result) }
         if (cachedFlow != null) onProgress?.invoke("Resuming from saved control-flow checkpoint", 1, 1)
+        cleanupLegacyNesOutputs(out)
         onProgress?.invoke("Writing vector-led Assembly", 0, controlFlow.functions.sumOf { it.instructions.size })
         writeReachableAssemblyListing(asm, controlFlow)
         writeAssemblyIndex(out, controlFlow)
@@ -228,6 +229,19 @@ internal object ConsoleRomAnalyzer {
         writeProgressMarker(out, "Complete", controlFlow.functions.sumOf { it.instructions.size }, controlFlow.functions.sumOf { it.instructions.size })
         onProgress?.invoke("NES analysis complete", 4, 4)
         return "NES ROM analyzed: mapper " + mapper + ", PRG " + prgSize + " bytes, CHR " + chrSize + " bytes. " + controlFlowCMessage
+    }
+
+    private fun cleanupLegacyNesOutputs(output: File) {
+        File(output, "nes-asm-parts").deleteRecursively()
+        File(output, "nes-functions").deleteRecursively()
+        File(output, "nes-pseudocode-linear.c").delete()
+        File(output, "nes-prg-disassembly.raw.asm").delete()
+        output.listFiles()?.forEach { file ->
+            if (file.name.matches(Regex("nes-pseudocode-bank-\\d+\\.c")) ||
+                file.name.matches(Regex("nes-reachable-bank-\\d+\\.asm"))) {
+                file.delete()
+            }
+        }
     }
 
     private data class NesAnalysisCheckpoint(
