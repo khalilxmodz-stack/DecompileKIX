@@ -162,7 +162,8 @@ internal object ConsoleRomAnalyzer {
             gp0,
             initialSp,
             sourceRole,
-            listOf(signatureRoot)
+            listOf(signatureRoot),
+            onProgress
         )
         onProgress?.invoke("PS1 MIPS functions and reports written", 5, 5)
 
