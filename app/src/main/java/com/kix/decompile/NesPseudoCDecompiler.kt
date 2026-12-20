@@ -508,8 +508,17 @@ internal object NesPseudoCDecompiler {
                         lastEndsWithReturn = true
                     }
                 }
-                instruction.mnemonic == "RTS" || instruction.mnemonic == "RTI" ||
-                    instruction.mnemonic == "BRK" || instruction.mnemonic == "KIL" -> {
+                instruction.mnemonic == "RTS" -> {
+                    val computed = targets("RTS_COMPUTED_JUMP", instruction).singleOrNull()
+                    if (computed != null) {
+                        if (!sequential(instruction, computed)) appendLine("    goto " + labelSymbol(computed) + ";")
+                        lastEndsWithReturn = false
+                    } else {
+                        appendLine("    return;")
+                        lastEndsWithReturn = true
+                    }
+                }
+                instruction.mnemonic == "RTI" || instruction.mnemonic == "BRK" || instruction.mnemonic == "KIL" -> {
                     appendLine("    return;")
                     lastEndsWithReturn = true
                 }
