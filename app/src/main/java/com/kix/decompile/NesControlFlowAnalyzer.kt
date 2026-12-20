@@ -1117,14 +1117,29 @@ internal object NesControlFlowAnalyzer {
             if (!raw.exists()) file.copyTo(raw, overwrite = false)
         }
 
-        val codeStarts = result.functions.flatMap { it.instructions }
-            .map { it.bank * BANK_16K + it.offset }.toSet()
-        val dataStarts = result.dataReferences.map {
-            it.targetBank * BANK_16K + it.targetOffset
-        }.toSet()
-        val rowPattern = Regex("^(bank\\d+)\\+([0-9A-Fa-f]{4})(\\s{2,}.*)$")
-        val statusSuffix = Regex("\\s+; \\[(REACHABLE_CODE|REFERENCED_DATA_CANDIDATE|UNREACHED_UNKNOWN)\\]$")
+        val reachableStarts = HashSet<Int>()
+        val reachableInstructionBytes = HashSet<Int>()
+        result.functions.forEach { function ->
+            function.instructions.forEach { instruction ->
+                val absolute = instruction.bank * BANK_16K + instruction.offset
+                reachableStarts.add(absolute)
+                instruction.bytes.indices.forEach { reachableInstructionBytes.add(absolute + it) }
+            }
+        }
+
+        val referencedDataBytes = HashSet<Int>()
+        result.dataReferences.forEach { reference ->
+            val length = if (reference.kind.contains("INDEXED")) 0x100 else 2
+            for (index in 0 until length) {
+                if (referencedDataBytes.size >= 100000) break
+                referencedDataBytes.add(reference.targetBank * BANK_16K + reference.targetOffset + index)
+            }
+        }
+
+        val rowPattern = Regex("^(bank\\d+)\\+([0-9A-Fa-f]{4})\\s{2,}([0-9A-Fa-f ]+?)\\s{2,}([A-Za-z.]+)(.*)$")
+        val statusSuffix = Regex("\\s+; \\[(REACHABLE_CODE|INSTRUCTION_OPERAND|REFERENCED_DATA_CANDIDATE|UNREACHED_UNKNOWN)\\]$")
         val temporary = File(file.parentFile, file.name + ".annotating.tmp")
+
         try {
             file.bufferedReader(Charsets.UTF_8).useLines { lines ->
                 temporary.bufferedWriter(Charsets.UTF_8).use { writer ->
@@ -1136,13 +1151,33 @@ internal object NesControlFlowAnalyzer {
                         } else {
                             val bank = match.groupValues[1].removePrefix("bank").toIntOrNull()
                             val offset = match.groupValues[2].toIntOrNull(16)
-                            val key = if (bank != null && offset != null) bank * BANK_16K + offset else -1
-                            val classification = when {
-                                key in codeStarts -> "[REACHABLE_CODE]"
-                                key in dataStarts -> "[REFERENCED_DATA_CANDIDATE]"
-                                else -> "[UNREACHED_UNKNOWN]"
+                            val absolute = if (bank != null && offset != null) bank * BANK_16K + offset else -1
+                            val bytes = match.groupValues[3].trim()
+                                .split(Regex("\\s+"))
+                                .mapNotNull { it.toIntOrNull(16) }
+                            when {
+                                absolute in reachableStarts -> {
+                                    writer.appendLine(line + "  ; [REACHABLE_CODE]")
+                                }
+                                absolute in reachableInstructionBytes -> {
+                                    writer.append(match.groupValues[1]).append("+").append(match.groupValues[2])
+                                    writer.append("  .byte ")
+                                    writer.append(bytes.joinToString(", ") { "0x" + hex(it, 2) })
+                                    writer.appendLine("  ; [INSTRUCTION_OPERAND]")
+                                }
+                                absolute in referencedDataBytes -> {
+                                    writer.append(match.groupValues[1]).append("+").append(match.groupValues[2])
+                                    writer.append("  .byte ")
+                                    writer.append(bytes.joinToString(", ") { "0x" + hex(it, 2) })
+                                    writer.appendLine("  ; [REFERENCED_DATA_CANDIDATE]")
+                                }
+                                else -> {
+                                    writer.append(match.groupValues[1]).append("+").append(match.groupValues[2])
+                                    writer.append("  .byte ")
+                                    writer.append(bytes.joinToString(", ") { "0x" + hex(it, 2) })
+                                    writer.appendLine("  ; [UNREACHED_UNKNOWN]")
+                                }
                             }
-                            writer.appendLine(line + "  ; " + classification)
                         }
                     }
                 }
