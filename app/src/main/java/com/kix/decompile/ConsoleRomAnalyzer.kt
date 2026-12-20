@@ -72,61 +72,115 @@ internal object ConsoleRomAnalyzer {
         }.getOrDefault(false)
     }
 
-    fun analyze(input: File, output: File, onProgress: ((String, Int, Int) -> Unit)? = null): String {
+    fun analyze(
+        input: File,
+        output: File,
+        sourceRole: String = "MAIN_EXECUTABLE",
+        onProgress: ((String, Int, Int) -> Unit)? = null
+    ): String {
         require(supports(input)) { "Unsupported console file. Expected NES iNES/NES 2.0 or PS-X EXE." }
         if (!output.exists() && !output.mkdirs()) error("Could not create console output directory.")
         RandomAccessFile(input, "r").use { raf ->
             val signature = ByteArray(8); raf.seek(0); raf.readFully(signature)
             return if (signature.toString(Charsets.US_ASCII).startsWith("PS-X EXE"))
-                analyzePsx(input, raf, output) else analyzeNes(input, raf, output, onProgress)
+                analyzePsx(input, raf, output, sourceRole, onProgress) else analyzeNes(input, raf, output, onProgress)
         }
     }
 
-    private fun analyzePsx(input: File, raf: RandomAccessFile, out: File): String {
+    private fun analyzePsx(
+        input: File,
+        raf: RandomAccessFile,
+        out: File,
+        sourceRole: String,
+        onProgress: ((String, Int, Int) -> Unit)?
+    ): String {
         require(raf.length() >= PSX_HEADER) { "PS-X EXE is shorter than its 0x800-byte header." }
-        val h = ByteArray(PSX_HEADER); raf.seek(0); raf.readFully(h)
-        val pc = u32(h, 0x10); val gp = u32(h, 0x14)
-        val load = u32(h, 0x18); val declared = u32(h, 0x1C)
-        val dataAddr = u32(h, 0x20); val dataSize = u32(h, 0x24)
-        val bssAddr = u32(h, 0x28); val bssSize = u32(h, 0x2C)
-        val stackAddr = u32(h, 0x30); val stackSize = u32(h, 0x34)
+        val h = ByteArray(PSX_HEADER)
+        raf.seek(0)
+        raf.readFully(h)
+
+        val pc0 = u32(h, 0x10)
+        val gp0 = u32(h, 0x14)
+        val textAddress = u32(h, 0x18)
+        val declaredTextSize = u32(h, 0x1C)
+        val dataAddress = u32(h, 0x20)
+        val dataSize = u32(h, 0x24)
+        val bssAddress = u32(h, 0x28)
+        val bssSize = u32(h, 0x2C)
+        val stackBase = u32(h, 0x30)
+        val stackOffset = u32(h, 0x34)
+        val initialSp = if (stackBase == 0L) 0L else (stackBase + stackOffset) and 0xFFFF_FFFFL
+        val marker = h.copyOfRange(0x4C, 0x80).toString(Charsets.ISO_8859_1)
+            .replace("\u0000", "").trim()
+
         val available = (raf.length() - PSX_HEADER).coerceAtLeast(0)
-        val size = minOf(declared, available, MAX_ASM.toLong())
+        val size = minOf(declaredTextSize, available, MAX_ASM.toLong()).toInt()
         require(size >= 4) { "PS-X EXE contains no usable text payload." }
-        val raw = File(out, "psx-text.bin"); copyRange(raf, PSX_HEADER.toLong(), size, raw)
-        val bytes = ByteArray(size.toInt()); raf.seek(PSX_HEADER.toLong()); raf.readFully(bytes)
-        val decoded = if (NativeCapstone.isAvailable) NativeCapstone.disassemble(
-            bytes, load, 3, 1 shl 2, 100000
-        ) else "; Capstone unavailable; raw text is preserved in psx-text.bin.\n"
-        val asm = File(out, "psx-disassembly.asm")
-        asm.writeText(buildString {
-            appendLine("; DecompileKIX · PlayStation 1 PS-X EXE")
-            appendLine("; CPU: R3000A / MIPS-I compatible")
-            appendLine("; PC=0x${hex(pc)} GP=0x${hex(gp)}")
-            appendLine("; Load address=0x${hex(load)}; declared text bytes=$declared")
-            appendLine("; Data=0x${hex(dataAddr)} / $dataSize; BSS=0x${hex(bssAddr)} / $bssSize")
-            appendLine("; Stack=0x${hex(stackAddr)} / $stackSize")
-            appendLine("; Raw unknown instructions are preserved by Capstone.")
-            appendLine(); append(decoded)
-        })
-        val pseudoC = File(out, "psx-pseudocode.c")
-        val pseudoRows = MipsPseudoCDecompiler.generate(asm, pseudoC, 32)
-        File(out, "psx-analysis.txt").writeText(buildString {
-            appendLine("DecompileKIX · PLAYSTATION 1 PS-X EXE")
-            appendLine("File: ${input.name}")
-            appendLine("File size: ${raf.length()} bytes; header: 0x800 bytes")
-            appendLine("PC: 0x${hex(pc)}; GP: 0x${hex(gp)}")
-            appendLine("Text address: 0x${hex(load)}; declared: $declared; processed: $size")
-            if (size < declared) appendLine("WARNING: payload size clamped to file bounds / 16 MiB safety cap.")
-            appendLine("Data: 0x${hex(dataAddr)} / $dataSize")
-            appendLine("BSS: 0x${hex(bssAddr)} / $bssSize")
-            appendLine("Stack: 0x${hex(stackAddr)} / $stackSize")
-            appendLine("Capstone: ${NativeCapstone.version()}")
-            appendLine("Assembly: ${asm.name}; raw text: ${raw.name}")
-            appendLine("Pseudo-C: ${pseudoC.name} ($pseudoRows translated instruction rows; heuristic)")
-            appendLine("Note: this does not recover original C/C++ source or unpack every proprietary game archive.")
-        })
-        return "PS1 PS-X EXE analyzed: $size text bytes processed; $pseudoRows pseudo-C rows generated."
+        val raw = File(out, "psx-text.bin")
+        copyRange(raf, PSX_HEADER.toLong(), size.toLong(), raw)
+        val bytes = ByteArray(size)
+        raf.seek(PSX_HEADER.toLong())
+        raf.readFully(bytes)
+
+        File(out, "psx-header.txt").writeText(buildString {
+            appendLine("DecompileKIX · PS-X EXE HEADER")
+            appendLine("Magic: PS-X EXE")
+            appendLine("Header bytes: 0x800")
+            appendLine("PC0 (initial PC): 0x" + hex(pc0))
+            appendLine("GP0 (initial GP): 0x" + hex(gp0))
+            appendLine("T_ADDR (load address): 0x" + hex(textAddress))
+            appendLine("T_SIZE (declared text/image bytes): " + declaredTextSize)
+            appendLine("Loaded bytes: " + size)
+            appendLine("D_ADDR (reserved field): 0x" + hex(dataAddress))
+            appendLine("D_SIZE (reserved field): " + dataSize)
+            appendLine("BSS: 0x" + hex(bssAddress) + " / " + bssSize + " bytes")
+            appendLine("Stack base: 0x" + hex(stackBase))
+            appendLine("Stack offset: 0x" + hex(stackOffset))
+            appendLine("Initial SP: 0x" + hex(initialSp))
+            appendLine("Region/title marker: " + marker)
+            if ((declaredTextSize and 0x7FFL) != 0L) {
+                appendLine("WARNING: declared T_SIZE is not a multiple of 0x800.")
+            }
+            if (size.toLong() < declaredTextSize) {
+                appendLine("WARNING: payload was clamped to available file bytes / 16 MiB safety cap.")
+            }
+            if ((textAddress and 3L) != 0L) appendLine("WARNING: T_ADDR is not four-byte aligned.")
+            if ((pc0 and 3L) != 0L) appendLine("WARNING: PC0 is not four-byte aligned.")
+            if (pc0 < textAddress || pc0 + 4L > textAddress + size.toLong()) {
+                appendLine("WARNING: PC0 is outside the loaded text/image range.")
+            }
+        }, Charsets.UTF_8)
+
+        onProgress?.invoke("Reading PS-X EXE header and initial registers", 1, 5)
+        val signatureRoot = File(input.parentFile, "psyq-signatures")
+        val resultMessage = PsxMipsAnalyzer.analyze(
+            input.name,
+            out,
+            bytes,
+            textAddress,
+            pc0,
+            gp0,
+            initialSp,
+            sourceRole,
+            listOf(signatureRoot)
+        )
+        onProgress?.invoke("PS1 MIPS functions and reports written", 5, 5)
+
+        File(out, "psx-analysis.txt").appendText(buildString {
+            appendLine()
+            appendLine("PS-X EXE HEADER SUMMARY")
+            appendLine("PC0: 0x" + hex(pc0))
+            appendLine("GP0: 0x" + hex(gp0))
+            appendLine("T_ADDR: 0x" + hex(textAddress))
+            appendLine("T_SIZE: " + declaredTextSize + " bytes")
+            appendLine("BSS: 0x" + hex(bssAddress) + " / " + bssSize)
+            appendLine("Stack: 0x" + hex(stackBase) + " + " + stackOffset + " => SP 0x" + hex(initialSp))
+            appendLine("Region marker: " + marker)
+            appendLine("Raw loaded payload: " + raw.name)
+            appendLine("Header details: psx-header.txt")
+        }, Charsets.UTF_8)
+
+        return resultMessage
     }
 
     private fun analyzeNes(
