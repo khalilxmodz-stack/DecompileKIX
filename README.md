@@ -2,7 +2,7 @@
 
 DecompileKIX is an Android reverse-engineering workspace. Each imported file gets an isolated project, the original is preserved in `input/`, and analysis engines write output under `output/`.
 
-## Current features (0.9.4)
+## Current features (0.9.5)
 
 - Modern dark Jetpack Compose interface and Android document-picker import.
 - Isolated project folder and persistent metadata for each imported file.
@@ -11,13 +11,32 @@ DecompileKIX is an Android reverse-engineering workspace. Each imported file get
 - ISO 9660 inspection and extraction, including SYSTEM.CNF / BOOT2 and IRX inventory.
 - ELF32 / ELF64 metadata, segments, sections, symbols and CRC analysis.
 - **PS2 VU Micro Mode**: VIF MPG candidate extraction, paired Upper/Lower VU disassembly and retained raw microprogram binaries. It is skipped automatically for discs containing a PS-X EXE; the VU action is hidden for detected PS1 projects.
-- **NES iNES / NES 2.0**: mapper-aware PRG control-flow analysis (NROM, CNROM, UxROM, MMC1, MMC3, AxROM), joined abstract states to reduce path explosion, heuristic recovery of indirect JMP / RTS jump-table targets, unique instruction counts and byte-coverage classification, project-local RAM symbol overrides, loop-structured pseudo-C beside the faithful instruction-level C lift, and palette-neutral CHR 2bpp PNG tile atlases.
+- **NES iNES / NES 2.0**: mapper-aware PRG tracing (NROM, CNROM, UxROM, MMC1, MMC3, AxROM), joined abstract states, official-opcode-only reachability by default, interleaved/split/relative jump-table candidate recovery, conservative if/else and loop structuring, direct C register/flag expressions, automatic RAM role candidates, Capstone MOS65XX audit, radare2/libr script export, and palette-neutral CHR 2bpp PNG tile atlases.
 - **PlayStation 1 PS-X EXE**: PC0/GP0/T_ADDR/T_SIZE analysis, PC0-led R3000A/MIPS-I control flow, branch-delay-slot-aware traversal, corrected COP0/COP load-store decoding, named GTE commands, stronger function discovery and function/call-graph reports. Assembly has local branch labels and the C lift preserves key R3000 branch/link/delay-slot ordering.
 - **PsyQ naming**: optional wildcard-aware signatures read from the project input/psyq-signatures folder. Top-level routine names and optional labels are matched; no third-party signature corpus is bundled.
 - **PS1 disc boot flow**: ISO/BIN/CUE with 2048-byte or raw 2352-byte sectors, SYSTEM.CNF BOOT resolution, automatic boot executable priority, PS1/PS2 scanner separation and separate labels for additional executable/overlay candidates.
-- Compact Capstone MIPS libraries are built for `armeabi-v7a` and `arm64-v8a` (these are app CPU ABIs, not the ELF target architecture).
+- Compact Capstone MIPS + MOS65XX native libraries are built for `armeabi-v7a` and `arm64-v8a` (these are app CPU ABIs, not the ELF target architecture).
 
 Workspace: `/storage/emulated/0/decompileKIX/FILES/`.
+
+### NES analysis improvements (0.9.5)
+
+The 6502 control-flow engine now accepts only the 151 official NMOS 6502 opcode bytes by default. This is based on opcode values rather than mnemonic names, so official NOP ($EA) remains valid while unofficial NOP encodings, SAX, AHX, LAX, and other undocumented opcodes stop the current path. Each stopped path is recorded in nes-suspicious-code.txt with its physical bank, CPU address and reason. This intentionally trades some reachability for fewer false code paths. Certain commercial NES titles do intentionally use undocumented opcodes; those ROMs may need an explicit opt-in policy later.
+
+Indirect dispatcher recovery now tries little-endian 16-bit target tables, paired low/high byte arrays indexed by the same X/Y register, small relative-byte tables, RTS target-minus-one addresses and bank-local pointer forms. Candidate targets must decode through a plausible run of official instructions before they are added to the control-flow graph. Two distinct destinations are sufficient to form a candidate table. Interleaved word tables use a case stride of two when emitted as an X/Y switch. All recovered edges remain heuristic and are identified as candidate cases; the report can still show zero where the ROM's dispatch pattern is not recognized.
+
+nes-structured-pseudocode.c now attempts conservative single-entry if/else diamonds even in functions without loops. Simple memory-polling loops, such as a single load followed by BPL/BMI/BEQ/BNE, can be emitted as a direct C while condition that performs the read and keeps the destination CPU register. Natural loops that do not match this safe pattern remain do/while. Irreducible flow and unproven indirect branches may still require goto; nes-structured-report.txt reports if/else conditions, else blocks, loops and remaining gotos separately.
+
+The C lift no longer calls instruction-emulation helpers such as nes_set_nz, nes_adc, nes_compare or nes_branch_taken. It emits register assignments, arithmetic, shifts, status-flag masks, comparisons and branch predicates directly in C. The external nes_read8 / nes_write8 hooks remain for memory and hardware-bus access; this is still reconstructed pseudo-C, not recovered original game source.
+
+RAM role inference now uses repeated access evidence (writes, increments/decrements, comparisons, masks, indexing and pointer use) and gives candidates AUTO_HIGH, AUTO_MEDIUM or AUTO_LOW labels. The report no longer collapses most addresses into an undifferentiated UNCLASSIFIED label: addresses without enough evidence are shown as RAM_BYTE_CANDIDATE / NOT_INFERRED. The $0770 and $0774 names remain clearly marked ANALYST_HINT; they are not counted as automatic inference. Project overrides still take precedence.
+
+Capstone 6.0.0-Alpha11 is built with both MIPS and MOS65XX/6502 support. On a 64-bit Android process, nes-capstone-audit.txt compares Capstone's linear-sweep instruction boundaries and bytes against the mapper-aware reachable list. It never promotes a linear-sweep result to reachable code. The MOS65XX cross-check is currently skipped on 32-bit processes until the pinned version is runtime-validated on ARMv7; the internal NES decoder remains active on ARM32.
+
+The radare2 integration exports nes-radare2-analysis.r2 plus nes-radare2-import.txt. Open the extracted PRG image with: r2 -i nes-radare2-analysis.r2 prg-rom.bin in an external radare2 installation. The script imports DecompileKIX's known physical PRG offsets and function starts, and deliberately avoids a global aaa sweep so data bytes are not blindly promoted to code. This is script-level libr interoperability, not a bundled radare2/libr binary. Capstone is BSD-licensed; radare2 core is primarily LGPLv3 and its plugins may have different licenses. See THIRD_PARTY_NOTICES.md.
+
+The NES checkpoint schema has been increased so the first 0.9.5 analysis rebuilds the ROM instead of reusing older jump-table/opcode results.
+
 
 ### NES analysis improvements (0.9.4)
 

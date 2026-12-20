@@ -4,8 +4,8 @@ project(kixcapstone LANGUAGES C CXX)
 include(FetchContent)
 
 # Capstone is built from its pinned upstream source for every Android ABI.
-# This app build intentionally enables only MIPS to keep the APK compact and
-# focus the native engine on PS2 / Emotion Engine executable analysis.
+# Enable MIPS for PS2/Emotion Engine and MOS65XX for an independent NES 6502 audit.
+# NES reachability remains mapper-aware in Kotlin; Capstone is only a second decoder.
 add_compile_options(-Os -ffunction-sections -fdata-sections)
 set(CAPSTONE_BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
 set(CAPSTONE_BUILD_STATIC_LIBS ON CACHE BOOL "" FORCE)
@@ -17,6 +17,7 @@ set(CAPSTONE_ARCHITECTURE_DEFAULT OFF CACHE BOOL "" FORCE)
 set(CAPSTONE_ARM_SUPPORT OFF CACHE BOOL "" FORCE)
 set(CAPSTONE_AARCH64_SUPPORT OFF CACHE BOOL "" FORCE)
 set(CAPSTONE_MIPS_SUPPORT ON CACHE BOOL "" FORCE)
+set(CAPSTONE_MOS65XX_SUPPORT ON CACHE BOOL "" FORCE)
 set(CAPSTONE_X86_SUPPORT OFF CACHE BOOL "" FORCE)
 set(CAPSTONE_PPC_SUPPORT OFF CACHE BOOL "" FORCE)
 set(CAPSTONE_RISCV_SUPPORT OFF CACHE BOOL "" FORCE)

@@ -2,9 +2,13 @@ package com.kix.decompile
 
 /**
  * JNI bridge to the pinned Capstone native library.
- * Native code is bundled for armeabi-v7a, arm64-v8a, x86 and x86_64.
+ * Native code is bundled for armeabi-v7a and arm64-v8a.
  */
 internal object NativeCapstone {
+    // Capstone 6.0.0-Alpha11 public enum values from include/capstone/capstone.h.
+    const val ARCH_MOS65XX: Int = 12
+    const val MODE_MOS65XX_6502: Int = 1 shl 1
+
     val isAvailable: Boolean by lazy {
         runCatching {
             System.loadLibrary("kixcapstone")

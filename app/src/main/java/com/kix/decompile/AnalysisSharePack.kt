@@ -12,7 +12,7 @@ internal object AnalysisSharePack {
     private const val MAX_FILES = 240
     private const val MAX_TOTAL_BYTES = 12L * 1024L * 1024L
     private const val MAX_SINGLE_FILE_BYTES = 1500L * 1024L
-    private val allowed = setOf("txt", "asm", "c", "h", "md", "json", "png")
+    private val allowed = setOf("txt", "asm", "c", "h", "md", "json", "png", "r2")
 
     data class ShareCandidate(
         val relativePath: String,
@@ -62,7 +62,7 @@ internal object AnalysisSharePack {
             val readme = buildString {
                 appendLine("DecompileKIX · SELECTABLE SHARE PACK")
                 appendLine("====================================")
-                appendLine("Contains selected text reports, Assembly, generated pseudo-C, and derived CHR tile preview PNGs.")
+                appendLine("Contains selected reports, Assembly, pseudo-C, CHR tile preview PNGs, and radare2 .r2 import scripts.")
                 appendLine("Raw ROM/ISO/ELF inputs, extracted binary assets and microcode files are excluded.")
                 appendLine("The structured pseudo-C is a conservative control-flow reconstruction, not the original game's source.")
                 appendLine("The app keeps the imported original file in the project input folder.")

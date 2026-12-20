@@ -61,6 +61,33 @@ internal object ConsoleRomAnalyzer {
 
     private val unofficial = setOf("KIL","SLO","RLA","SRE","RRA","SAX","ANC","ALR","ARR","XAA","AHX","TAS","SHY","SHX","LAX","LAS","DCP","AXS","ISC")
 
+    // The NMOS 6502 official instruction map. Unofficial NOP variants are excluded too,
+    // because mnemonic-only filtering cannot distinguish them from the official $EA NOP.
+    private val official6502Opcodes = setOf(
+        0x00,0x01,0x05,0x06,0x08,0x09,0x0A,0x0D,0x0E,
+        0x10,0x11,0x15,0x16,0x18,0x19,0x1D,0x1E,
+        0x20,0x21,0x24,0x25,0x26,0x28,0x29,0x2A,0x2C,0x2D,0x2E,
+        0x30,0x31,0x35,0x36,0x38,0x39,0x3D,0x3E,
+        0x40,0x41,0x45,0x46,0x48,0x49,0x4A,0x4C,0x4D,0x4E,
+        0x50,0x51,0x55,0x56,0x58,0x59,0x5D,0x5E,
+        0x60,0x61,0x65,0x66,0x68,0x69,0x6A,0x6C,0x6D,0x6E,
+        0x70,0x71,0x75,0x76,0x78,0x79,0x7D,0x7E,
+        0x81,0x84,0x85,0x86,0x88,0x8A,0x8C,0x8D,0x8E,
+        0x90,0x91,0x94,0x95,0x96,0x98,0x99,0x9A,0x9D,
+        0xA0,0xA1,0xA2,0xA4,0xA5,0xA6,0xA8,0xA9,0xAA,0xAC,0xAD,0xAE,
+        0xB0,0xB1,0xB4,0xB5,0xB6,0xB8,0xB9,0xBA,0xBC,0xBD,0xBE,
+        0xC0,0xC1,0xC4,0xC5,0xC6,0xC8,0xC9,0xCA,0xCC,0xCD,0xCE,
+        0xD0,0xD1,0xD5,0xD6,0xD8,0xD9,0xDD,0xDE,
+        0xE0,0xE1,0xE4,0xE5,0xE6,0xE8,0xE9,0xEA,0xEC,0xED,0xEE,
+        0xF0,0xF1,0xF5,0xF6,0xF8,0xF9,0xFD,0xFE
+    )
+
+    internal fun isOfficial6502Opcode(opcode: Int): Boolean =
+        (opcode and 0xFF) in official6502Opcodes
+
+    internal fun isUnofficial6502Opcode(opcode: Int): Boolean =
+        !isOfficial6502Opcode(opcode)
+
     fun supports(file: File): Boolean {
         if (!file.isFile || file.length() < HEADER) return false
         return runCatching {
@@ -261,7 +288,7 @@ internal object ConsoleRomAnalyzer {
         val formatName = if (nes2) "NES 2.0" else "iNES 1.0"
         val trainerName = trainer?.name ?: "none"
         val chrName = chr?.name ?: "CHR RAM/no CHR-ROM"
-        val ramSymbols = NesRamSymbolDatabase.load(input.parentFile)
+        val analystRamSymbols = NesRamSymbolDatabase.load(input.parentFile)
         val chrPreviewMessage = NesChrTileDecoder.decode(chr, out)
         val asm = File(out, "nes-prg-disassembly.asm")
         // Vector-based tracing determines the instruction boundaries before Assembly is written.
@@ -296,6 +323,11 @@ internal object ConsoleRomAnalyzer {
         }.also { result -> saveNesCheckpoint(checkpointFile, input, mapper, count, result) }
         if (cachedFlow != null) onProgress?.invoke("Resuming from saved control-flow checkpoint", 1, 1)
         cleanupLegacyNesOutputs(out)
+        // Automatically inferred roles are weaker than explicit analyst/project names.
+        // The latter take precedence and retain their ANALYST_HINT/PROJECT_OVERRIDE confidence.
+        val ramSymbols = NesRamSymbolDatabase.infer(controlFlow) + analystRamSymbols
+        val capstoneAuditMessage = NesCapstoneAudit.run(rom, controlFlow, out)
+        val radare2ExportMessage = NesRadare2Interop.write(prg, controlFlow, out)
         val uniqueInstructionCount = NesControlFlowAnalyzer.uniqueInstructionCount(controlFlow)
         onProgress?.invoke("Writing vector-led Assembly", 0, uniqueInstructionCount)
         writeReachableAssemblyListing(asm, controlFlow)
@@ -333,6 +365,13 @@ internal object ConsoleRomAnalyzer {
             appendLine("Structured pseudo-C: nes-structured-pseudocode.c")
             appendLine("RAM symbol map: nes-symbol-map.txt; RAM access roles: nes-ram-inference.txt")
             appendLine("CHR tile atlases: nes-chr-tiles-index.txt")
+            appendLine("Suspicious unofficial-opcode boundaries: nes-suspicious-code.txt (strict official-only mode)")
+            appendLine("RAM auto-inference: AUTO_HIGH / AUTO_MEDIUM / AUTO_LOW candidates; analyst hints remain separate")
+            appendLine("Capstone audit: $capstoneAuditMessage")
+            appendLine("Capstone report: nes-capstone-audit.txt")
+            appendLine("radare2/libr export: $radare2ExportMessage")
+            appendLine("radare2 script: nes-radare2-analysis.r2")
+            appendLine("radare2 license note: external radare2 core is LGPLv3; plugins carry their own licenses.")
             if (prgSize > count) appendLine("WARNING: disassembly limited to $count bytes.")
             controlFlow.warnings.forEach { appendLine("WARNING: " + it) }
             appendLine("Checkpoint: nes-analysis-checkpoint.bin is reused for the exact unchanged input file.")
@@ -357,7 +396,11 @@ internal object ConsoleRomAnalyzer {
             "nes-pseudocode.h",
             "nes-structured-pseudocode.c",
             "nes-chr-tiles-index.txt",
-            "nes-ram-inference.txt"
+            "nes-ram-inference.txt",
+            "nes-suspicious-code.txt",
+            "nes-capstone-audit.txt",
+            "nes-radare2-import.txt",
+            "nes-radare2-analysis.r2"
         ).all { File(output, it).isFile && File(output, it).length() > 0L } &&
             File(output, "nes-functions").isDirectory
     }
@@ -395,7 +438,7 @@ internal object ConsoleRomAnalyzer {
         return runCatching {
             ObjectInputStream(GZIPInputStream(FileInputStream(checkpoint).buffered())).use { stream ->
                 val saved = stream.readObject() as? NesAnalysisCheckpoint ?: return@use null
-                if (saved.schema != 3 ||
+                if (saved.schema != 4 ||
                     saved.path != input.canonicalPath ||
                     saved.length != input.length() ||
                     saved.modified != input.lastModified() ||
@@ -416,7 +459,7 @@ internal object ConsoleRomAnalyzer {
         val temporary = File(checkpoint.parentFile, checkpoint.name + ".tmp")
         ObjectOutputStream(GZIPOutputStream(BufferedOutputStream(FileOutputStream(temporary)))).use { stream ->
             stream.writeObject(NesAnalysisCheckpoint(
-                3, input.canonicalPath, input.length(), input.lastModified(), mapper, prgBytes, result
+                4, input.canonicalPath, input.length(), input.lastModified(), mapper, prgBytes, result
             ))
         }
         if (checkpoint.exists() && !checkpoint.delete()) {

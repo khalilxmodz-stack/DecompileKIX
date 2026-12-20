@@ -174,6 +174,7 @@ internal object NesControlFlowAnalyzer {
         mapper: Int,
         vectorBytes: ByteArray,
         truncated: Boolean = false,
+        allowUnofficialOpcodes: Boolean = false,
         onProgress: ((String, Int, Int) -> Unit)? = null
     ): Result {
         require(prgBytes.isNotEmpty()) { "NES PRG data is empty; control-flow analysis cannot start." }
@@ -584,10 +585,9 @@ internal object NesControlFlowAnalyzer {
 
 
         /**
-         * Heuristically recovers indirect dispatch targets from indexed PRG reads.
-         * Both interleaved 16-bit tables and separate low/high arrays are checked.
-         * Only tables with at least three distinct executable-looking destinations
-         * are followed; each recovered case remains explicitly marked as a candidate.
+         * Recover indirect dispatch targets from indexed ROM reads preceding JMP/RTS.
+         * Tries interleaved words, split low/high arrays and small relative byte tables.
+         * Only candidates with a plausible official-opcode prologue are scheduled.
          */
         fun recoverJumpTableTargets(
             functionId: String,
@@ -601,142 +601,204 @@ internal object NesControlFlowAnalyzer {
                     it.bank == reference.sourceBank && it.address == reference.sourceAddress
                 } ?: return@mapNotNull null
                 if (!reference.kind.contains("INDEXED")) return@mapNotNull null
-                if (source.bank == from.bank && from.offset - source.offset !in 0..0x300) {
+                if (source.bank != from.bank || from.offset - source.offset !in 0..0x800) {
                     return@mapNotNull null
                 }
-                reference to source
-            }.distinctBy { it.first.targetBank.toString() + ":" + it.first.targetOffset }
+                if (source.mode !in setOf("abx", "aby")) return@mapNotNull null
+                if (source.mnemonic !in setOf("LDA", "LDX", "LDY", "CMP")) return@mapNotNull null
+                Triple(reference, source, if (source.mode == "abx") "X" else "Y")
+            }.distinctBy {
+                it.first.targetBank.toString() + ":" + it.first.targetOffset + ":" + it.third
+            }.take(80)
 
-            if (refs.isEmpty()) return 0
-
-            fun indexRegister(sources: List<Pair<DataReference, Instruction>>): String {
-                val registers = sources.mapNotNull { (_, instruction) ->
-                    when (instruction.mode) {
-                        "abx", "indx" -> "X"
-                        "aby", "indy" -> "Y"
-                        else -> null
-                    }
-                }.distinct()
-                return registers.singleOrNull() ?: "UNKNOWN"
-            }
-
-            fun resolveTarget(rawAddress: Int): Location? {
-                for (address in listOf(rawAddress and 0xFFFF, (rawAddress + 1) and 0xFFFF).distinct()) {
-                    val candidate = mapAddress(address, mapperState) ?: continue
-                    val opcode = prgBytes.getOrNull(candidate.fileOffset)?.toInt()?.and(0xFF) ?: continue
-                    val name = ConsoleRomAnalyzer.opcodeName(opcode)
-                    if (name == "KIL" || name == "BRK" || name == "???") continue
-                    val length = ConsoleRomAnalyzer.instructionLength(ConsoleRomAnalyzer.opcodeMode(opcode))
-                    val bankBytes = minOf(BANK_16K, prgBytes.size - candidate.bank * BANK_16K)
-                    if (candidate.offset + length > bankBytes) continue
-                    return candidate
+            fun validateCodeStart(location: Location): Int {
+                var offset = location.offset
+                var valid = 0
+                var usefulFlow = false
+                val bankStart = location.bank * BANK_16K
+                val bankLength = minOf(BANK_16K, prgBytes.size - bankStart)
+                for (instructionIndex in 0 until 6) {
+                    val absolute = bankStart + offset
+                    val opcode = prgBytes.getOrNull(absolute)?.toInt()?.and(0xFF) ?: break
+                    if (!allowUnofficialOpcodes && !ConsoleRomAnalyzer.isOfficial6502Opcode(opcode)) break
+                    val mnemonic = ConsoleRomAnalyzer.opcodeName(opcode)
+                    if (mnemonic in setOf("BRK", "RTI", "KIL", "???")) break
+                    val mode = ConsoleRomAnalyzer.opcodeMode(opcode)
+                    val length = ConsoleRomAnalyzer.instructionLength(mode)
+                    if (offset < 0 || offset + length > bankLength) break
+                    valid++
+                    if (mnemonic in branchMnemonics || mnemonic in setOf("JMP", "JSR", "RTS")) usefulFlow = true
+                    offset += length
                 }
-                return null
+                return valid * 10 + if (usefulFlow) 8 else 0
             }
 
-            data class TableGuess(
+            fun resolveCodeTarget(raw: Int): Pair<Location, Int>? {
+                val addresses = linkedSetOf<Int>()
+                val value = raw and 0xFFFF
+                if (value in 0x8000..0xFFFF) {
+                    addresses.add(value)
+                    addresses.add((value + 1) and 0xFFFF)
+                } else if (value in 0x0000..0x3FFF) {
+                    addresses.add(0x8000 or value)
+                    addresses.add(0xC000 or value)
+                    addresses.add(0x8000 or ((value + 1) and 0x3FFF))
+                    addresses.add(0xC000 or ((value + 1) and 0x3FFF))
+                }
+                return addresses.asSequence().mapNotNull { address ->
+                    val loc = mapAddress(address, mapperState) ?: return@mapNotNull null
+                    val score = validateCodeStart(loc)
+                    if (score >= 28) loc to score else null
+                }.maxByOrNull { it.second }
+            }
+
+            data class Guess(
                 val label: String,
                 val register: String,
-                val entries: List<Pair<Int, Location>>
+                val entries: List<Pair<Int, Pair<Location, Int>>>,
+                val score: Int
             )
-
-            val guesses = mutableListOf<TableGuess>()
+            val guesses = mutableListOf<Guess>()
 
             fun addGuess(
                 label: String,
-                sources: List<Pair<DataReference, Instruction>>,
-                entries: List<Pair<Int, Location>>
+                register: String,
+                caseStride: Int,
+                entries: List<Pair<Int, Pair<Location, Int>>>
             ) {
-                val unique = entries.distinctBy { it.second.key }
-                if (unique.size >= 3) guesses.add(TableGuess(label, indexRegister(sources), unique))
+                val distinctCases = entries.distinctBy { it.first }
+                val distinctTargets = distinctCases.map { it.second.first.key }.distinct()
+                if (distinctCases.size >= 2 && distinctTargets.size >= 2) {
+                    val score = distinctCases.sumOf { it.second.second } + distinctTargets.size * 12
+                    guesses.add(Guess(label, register, caseStride, distinctCases, score))
+                }
             }
 
-            // Standard little-endian word tables.
-            refs.forEach { (reference, _) ->
+            // Interleaved little-endian 16-bit pointers.
+            refs.forEach { (reference, _, register) ->
                 val bankStart = reference.targetBank * BANK_16K
                 val bankLength = minOf(BANK_16K, prgBytes.size - bankStart)
-                val entries = mutableListOf<Pair<Int, Location>>()
+                val entries = mutableListOf<Pair<Int, Pair<Location, Int>>>()
                 var invalidRun = 0
-                for (index in 0 until 64) {
+                for (index in 0 until 96) {
                     val offset = reference.targetOffset + index * 2
                     if (offset < 0 || offset + 1 >= bankLength) break
                     val raw = (prgBytes[bankStart + offset].toInt() and 0xFF) or
                         ((prgBytes[bankStart + offset + 1].toInt() and 0xFF) shl 8)
-                    val destination = resolveTarget(raw)
-                    if (destination == null) {
+                    val target = resolveCodeTarget(raw)
+                    if (target == null) {
                         invalidRun++
-                        if (invalidRun >= 4 && entries.size >= 3) break
+                        if (invalidRun >= 3 && entries.size >= 2) break
                     } else {
-                        entries.add(index to destination)
+                        entries.add(index to target)
                         invalidRun = 0
                     }
                 }
                 addGuess(
-                    "word table bank${reference.targetBank}+0x${hex(reference.targetOffset, 4)}",
-                    refs.filter { it.first.targetBank == reference.targetBank &&
-                        it.first.targetOffset == reference.targetOffset },
+                    "interleaved word table bank${reference.targetBank}+0x${hex(reference.targetOffset, 4)}",
+                    register,
+                    2,
                     entries
                 )
             }
 
-            // Separate low/high byte arrays used by some 6502 dispatchers.
-            val pairLimit = minOf(refs.size, 24)
+            // Separate low/high byte arrays. The same X/Y register must index both arrays.
+            val pairLimit = minOf(refs.size, 80)
             for (leftIndex in 0 until pairLimit) {
                 for (rightIndex in leftIndex + 1 until pairLimit) {
                     val left = refs[leftIndex]
                     val right = refs[rightIndex]
-                    if (left.first.targetBank != right.first.targetBank ||
+                    if (left.third != right.third ||
+                        left.first.targetBank != right.first.targetBank ||
                         left.first.targetOffset == right.first.targetOffset) continue
                     val bankStart = left.first.targetBank * BANK_16K
                     val bankLength = minOf(BANK_16K, prgBytes.size - bankStart)
-                    val entries = mutableListOf<Pair<Int, Location>>()
+                    val entries = mutableListOf<Pair<Int, Pair<Location, Int>>>()
                     var invalidRun = 0
-                    for (index in 0 until 64) {
+                    for (index in 0 until 96) {
                         val lowOffset = left.first.targetOffset + index
                         val highOffset = right.first.targetOffset + index
                         if (lowOffset !in 0 until bankLength || highOffset !in 0 until bankLength) break
                         val raw = (prgBytes[bankStart + lowOffset].toInt() and 0xFF) or
                             ((prgBytes[bankStart + highOffset].toInt() and 0xFF) shl 8)
-                        val destination = resolveTarget(raw)
-                        if (destination == null) {
+                        val target = resolveCodeTarget(raw)
+                        if (target == null) {
                             invalidRun++
-                            if (invalidRun >= 4 && entries.size >= 3) break
+                            if (invalidRun >= 3 && entries.size >= 2) break
                         } else {
-                            entries.add(index to destination)
+                            entries.add(index to target)
                             invalidRun = 0
                         }
                     }
                     addGuess(
-                        "paired byte tables bank${left.first.targetBank}+0x${hex(left.first.targetOffset, 4)} / " +
+                        "split low/high tables bank${left.first.targetBank}+0x${hex(left.first.targetOffset, 4)} / " +
                             "0x${hex(right.first.targetOffset, 4)}",
-                        listOf(left, right),
+                        left.third,
+                        1,
                         entries
                     )
                 }
             }
 
-            val best = guesses.maxByOrNull { it.entries.size } ?: return 0
+            // Relative byte tables used by compact switch dispatchers.
+            refs.forEach { (reference, source, register) ->
+                val bankStart = reference.targetBank * BANK_16K
+                val bankLength = minOf(BANK_16K, prgBytes.size - bankStart)
+                val entries = mutableListOf<Pair<Int, Pair<Location, Int>>>()
+                for (index in 0 until 48) {
+                    val offset = reference.targetOffset + index
+                    if (offset !in 0 until bankLength) break
+                    val raw = prgBytes[bankStart + offset].toInt()
+                    val signed = if (raw and 0x80 != 0) raw - 256 else raw
+                    val addresses = listOf(
+                        (source.address + signed) and 0xFFFF,
+                        ((source.address and 0xFF00) or ((source.address + signed) and 0xFF)) and 0xFFFF,
+                        (0x8000 + reference.targetOffset + signed) and 0xFFFF,
+                        (0xC000 + reference.targetOffset + signed) and 0xFFFF
+                    )
+                    val target = addresses.asSequence().mapNotNull { address ->
+                        val loc = mapAddress(address, mapperState) ?: return@mapNotNull null
+                        val score = validateCodeStart(loc)
+                        if (score >= 38) loc to score else null
+                    }.maxByOrNull { it.second }
+                    if (target != null) entries.add(index to target)
+                }
+                addGuess(
+                    "relative-byte table bank${reference.targetBank}+0x${hex(reference.targetOffset, 4)}",
+                    register,
+                    1,
+                    entries
+                )
+            }
+
+            val best = guesses.maxByOrNull { it.score } ?: run {
+                work.endReasons.add(
+                    "Indirect dispatcher at 0x${hex(from.address, 4)}: tested ${refs.size} indexed PRG reference(s); " +
+                        "no table produced two distinct targets with plausible official-opcode prologues."
+                )
+                return 0
+            }
+
             var recovered = 0
-            best.entries.forEach { (caseIndex, destination) ->
-                val kind = "JUMP_TABLE_" + best.register + "_CASE_" + caseIndex
-                if (scheduleAddress(functionId, from, destination.address, mapperState, facts, kind, true)) {
+            best.entries.forEach { (caseIndex, targetAndScore) ->
+                val target = targetAndScore.first
+                val kind = "JUMP_TABLE_${best.register}_CASE_${caseIndex * best.caseStride}"
+                if (scheduleAddress(functionId, from, target.address, mapperState, facts, kind, true)) {
                     recovered++
                 }
             }
             if (recovered > 0) {
                 work.endReasons.add(
-                    "Recovered $recovered heuristic indirect-dispatch target(s) from ${best.label}; " +
-                        "the case index/register must still be verified against runtime state."
+                    "Recovered $recovered indirect-dispatch target(s) from ${best.label}; table order remains heuristic."
                 )
                 warnings.add(
-                    "Heuristic jump-table recovery expanded $recovered target(s) at 0x${hex(from.address, 4)}. " +
-                        "Targets are candidate code paths, not proof of every switch case."
+                    "Jump-table recovery at 0x${hex(from.address, 4)} expanded $recovered candidate case(s) from ${best.label}."
                 )
             }
             return recovered
         }
 
-        // NES vectors are read from the final six PRG bytes, but analyzed only if
+// NES vectors are read from the final six PRG bytes, but analyzed only if
         // their backing bytes are part of the scanned prefix.
         if (vectorBytes.size >= 6 && !truncated) {
             val vectors = listOf(
@@ -816,6 +878,17 @@ internal object NesControlFlowAnalyzer {
                 location.bank, location.offset, location.address, rawBytes, mnemonic, mode,
                 ConsoleRomAnalyzer.formatOperand(mode, lo, hi, location.address), target, fallthrough
             )
+            if (!allowUnofficialOpcodes && !ConsoleRomAnalyzer.isOfficial6502Opcode(opcode)) {
+                val warning = "Suspicious unofficial 6502 opcode 0x" + hex(opcode, 2) +
+                    " (" + mnemonic + ") at bank" + location.bank + "+0x" + hex(location.offset, 4) +
+                    " / CPU 0x" + hex(location.address, 4) +
+                    "; decoding stopped here to avoid treating data as executable code."
+                work.endReasons.add(warning)
+                warnings.add(warning)
+                flowEdges.add(FlowEdge(task.functionId, location.bank, location.address,
+                    null, null, "SUSPICIOUS_UNOFFICIAL_OPCODE"))
+                continue
+            }
             work.instructions[instruction.key] = instruction
             // Count physical instructions once, not repeated executions under different states.
             if (decodedInstructionKeys.add(instruction.bank * BANK_16K + instruction.offset)) totalInstructions++
@@ -1035,6 +1108,8 @@ internal object NesControlFlowAnalyzer {
             out.appendLine("Call edges: " + result.callEdges.size)
             out.appendLine("Control-flow edges: " + result.flowEdges.size)
             out.appendLine("Recovered jump-table candidate edges: " + result.flowEdges.count { it.kind.startsWith("JUMP_TABLE_") })
+            out.appendLine("Suspicious unofficial opcode stops: " + result.warnings.count { it.startsWith("Suspicious unofficial 6502 opcode") })
+            out.appendLine("Unofficial opcodes accepted: " + (if (result.warnings.any { it.contains("Unofficial opcode mode enabled") }) "yes" else "no; strict official-only mode"))
             out.appendLine("Resolved PRG bank writes: " + result.bankSwitches.size)
             out.appendLine("ROM data references: " + result.dataReferences.size)
             out.appendLine()
@@ -1287,6 +1362,28 @@ internal object NesControlFlowAnalyzer {
             }
         }
 
+        val suspiciousEdges = result.flowEdges.filter { it.kind == "SUSPICIOUS_UNOFFICIAL_OPCODE" }
+        File(outputDirectory, "nes-suspicious-code.txt").writeText(buildString {
+            appendLine("DecompileKIX · NES SUSPICIOUS CODE / DATA BOUNDARIES")
+            appendLine("Default policy: official NMOS 6502 opcodes only (NES 2A03 has decimal arithmetic disabled).")
+            appendLine("Unofficial opcode bytes stop a path; they are not added to the reachable instruction set.")
+            appendLine("Suspicious opcode boundaries: " + suspiciousEdges.size)
+            appendLine()
+            suspiciousEdges.forEach { edge ->
+                val owner = result.functions.firstOrNull { it.id == edge.functionId }
+                appendLine("function=" + edge.functionId +
+                    " bank=" + edge.fromBank +
+                    " cpu=0x" + hex(edge.fromAddress, 4) +
+                    " classification=UNOFFICIAL_OPCODE_OR_DATA")
+                owner?.endReasons?.filter { "0x" + hex(edge.fromAddress, 4) in it }?.forEach {
+                    appendLine("  " + it)
+                }
+            }
+            appendLine()
+            appendLine("Important: some commercial NES software intentionally uses unofficial opcodes.")
+            appendLine("For such ROMs, a future explicit opt-in mode may allow those paths; it must not be the default.")
+        }, Charsets.UTF_8)
+
         File(outputDirectory, "nes-control-flow.json").bufferedWriter(Charsets.UTF_8).use { out ->
             out.appendLine("{")
             out.appendLine("  \"mapper\": " + result.mapper + ",")
@@ -1296,6 +1393,8 @@ internal object NesControlFlowAnalyzer {
             out.appendLine("  \"callCount\": " + result.callEdges.size + ",")
             out.appendLine("  \"uniqueInstructionCount\": " + uniqueInstructionCount(result) + ",")
             out.appendLine("  \"jumpTableCandidateCount\": " + result.flowEdges.count { it.kind.startsWith("JUMP_TABLE_") } + ",")
+            out.appendLine("  \"suspiciousUnofficialOpcodeCount\": " + result.flowEdges.count { it.kind == "SUSPICIOUS_UNOFFICIAL_OPCODE" } + ",")
+            out.appendLine("  \"unofficialOpcodesAllowed\": false,")
             out.append("  \"entries\": [")
             result.entries.forEachIndexed { index, entry ->
                 if (index > 0) out.append(",")
@@ -1392,12 +1491,17 @@ internal object NesControlFlowAnalyzer {
                 appendLine("0x" + hex(address, 4) + "  " + name)
             }
             appendLine()
-            appendLine("REFERENCED RAM")
-            ramSymbols.toSortedMap().forEach { (address, symbol) ->
+            appendLine("AUTO-INFERRED RAM CANDIDATES")
+            ramSymbols.toSortedMap().filter { it.value.confidence.startsWith("AUTO_") }.forEach { (address, symbol) ->
+                appendLine("0x" + hex(address, 4) + "  " + symbol.name + "  [" + symbol.confidence + "]  " + symbol.description)
+            }
+            appendLine()
+            appendLine("ANALYST HINTS / PROJECT OVERRIDES (not automatic inference)")
+            ramSymbols.toSortedMap().filter { !it.value.confidence.startsWith("AUTO_") }.forEach { (address, symbol) ->
                 appendLine("0x" + hex(address, 4) + "  " + symbol.name + "  [" + symbol.confidence + "]  " + symbol.description)
             }
             ramAddresses.sorted().filter { it !in ramSymbols.keys }.forEach { address ->
-                appendLine("0x" + hex(address, 4) + "  NES_RAM_" + hex(address, 4))
+                appendLine("0x" + hex(address, 4) + "  NES_RAM_" + hex(address, 4) + "  [NOT_INFERRED]")
             }
         }, Charsets.UTF_8)
 
@@ -1419,19 +1523,32 @@ internal object NesControlFlowAnalyzer {
         }
         File(outputDirectory, "nes-ram-inference.txt").writeText(buildString {
             appendLine("DecompileKIX · NES GAME RAM ACCESS / ROLE CANDIDATES")
-            appendLine("Access-pattern labels are heuristics, not proof of source-level variable meaning.")
-            ramUsage.toSortedMap().forEach { (address, uses) ->
+            appendLine("Role names are statistical candidates; they are not recovered source variable names.")
+            appendLine("AUTO_HIGH / AUTO_MEDIUM / AUTO_LOW are pattern confidence bands, not probabilities.")
+            appendLine("ANALYST_HINT and PROJECT_OVERRIDE are never counted as automatic inference.")
+            val addresses = (ramUsage.keys + ramSymbols.keys).toSortedSet()
+            addresses.forEach { address ->
+                val uses = ramUsage[address].orEmpty()
                 val writes = uses.count { it.endsWith(":WRITE") }
                 val reads = uses.count { it.endsWith(":READ") }
                 val operations = uses.map { it.substringBefore(':') }.toSet()
+                val symbol = ramSymbols[address]
                 val role = when {
+                    symbol != null -> symbol.name.substringAfter("NES_RAM_")
                     operations.any { it == "INC" || it == "DEC" } -> "COUNTER_CANDIDATE"
                     operations.any { it == "CMP" || it == "CPX" || it == "CPY" || it == "BIT" } -> "STATE_OR_FLAG_CANDIDATE"
-                    else -> "UNCLASSIFIED_RAM_VALUE"
+                    writes > 0 && reads > 0 -> "MUTABLE_RAM_BYTE_CANDIDATE"
+                    writes > 0 -> "WRITTEN_RAM_BYTE_CANDIDATE"
+                    reads > 0 -> "READ_RAM_BYTE_CANDIDATE"
+                    else -> "RAM_BYTE_CANDIDATE"
                 }
-                val symbol = ramSymbols[address]?.name ?: "NES_RAM_" + hex(address, 4)
-                appendLine("0x" + hex(address, 4) + "  " + symbol + "  role=" + role +
-                    "  reads=" + reads + "  writes=" + writes + "  ops=" + operations.sorted().joinToString(","))
+                val confidence = symbol?.confidence ?: "NOT_INFERRED"
+                val description = symbol?.description ?: "Insufficient repeated access-pattern evidence for a stronger role."
+                appendLine("0x" + hex(address, 4) + "  " + (symbol?.name ?: "NES_RAM_" + hex(address, 4)) +
+                    "  role=" + role + "  source=" + confidence +
+                    "  reads=" + reads + "  writes=" + writes +
+                    "  ops=" + operations.sorted().joinToString(",") +
+                    "  evidence=" + description)
             }
         }, Charsets.UTF_8)
     }
