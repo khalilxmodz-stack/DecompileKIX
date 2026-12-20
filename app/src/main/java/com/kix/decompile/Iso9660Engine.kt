@@ -49,6 +49,18 @@ object Iso9660Engine {
         val flags: Int
     )
 
+    fun cueReferencedFiles(cueFile: File): List<String> {
+        if (!cueFile.isFile || !cueFile.extension.equals("cue", true)) return emptyList()
+        val lines = runCatching { cueFile.readLines(Charsets.ISO_8859_1) }.getOrNull() ?: return emptyList()
+        return lines.mapNotNull { line ->
+            Regex("""(?i)^\\s*FILE\\s+"([^"]+)"\\s+\\w+\\s*$""")
+                .matchEntire(line)?.groupValues?.getOrNull(1)
+                ?.replace('\\\\', '/')
+                ?.trim()
+                ?.takeIf { it.isNotBlank() }
+        }.distinct()
+    }
+
     fun supports(file: File): Boolean {
         if (!file.isFile) return false
         return runCatching {
