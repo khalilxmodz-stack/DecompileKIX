@@ -147,59 +147,67 @@ internal object NesPseudoCDecompiler {
         val functionRoot = File(outputDirectory, "nes-functions")
         if (!functionRoot.exists() && !functionRoot.mkdirs()) error("Could not create NES function output directory.")
         val symbols = result.functions.associate { it.id to functionSymbol(it.id) }
-        val header = controlFlowHeader(result, symbols)
-        File(outputDirectory, "nes-pseudocode.h").writeText(header, Charsets.UTF_8)
-
-        val master = buildString {
-            appendLine("/* DecompileKIX · reachable NES pseudo-C; not original source recovery. */")
-            appendLine("#include \"nes-pseudocode.h\"")
-            appendLine()
-            result.functions.forEach { append(renderFunction(it, result, symbols)) }
-            if (result.functions.isEmpty()) appendLine("/* No reachable function was mapped from the cartridge vectors. */")
-        }
-        File(outputDirectory, "nes-pseudocode.c").writeText(master, Charsets.UTF_8)
-
-        val allAssembly = StringBuilder()
-        result.functions.forEach { function ->
-            val friendly = functionName(function, result)
-            val stem = safeFileName(friendly + "_" + function.id.lowercase(Locale.ROOT))
-            File(functionRoot, stem + ".c").writeText(
-                "#include \"../nes-pseudocode.h\"\n\n" + renderFunction(function, result, symbols),
-                Charsets.UTF_8
-            )
-            val asm = renderFunctionAssembly(function, friendly)
-            File(functionRoot, stem + ".asm").writeText(asm, Charsets.UTF_8)
-            allAssembly.appendLine(asm.trimEnd()).appendLine()
-        }
-        File(outputDirectory, "nes-reachable-assembly.asm").writeText(
-            "; DecompileKIX · reachable NES Assembly grouped by function\n\n" + allAssembly,
-            Charsets.UTF_8
+        File(outputDirectory, "nes-pseudocode.h").writeText(
+            controlFlowHeader(result, symbols), Charsets.UTF_8
         )
+
+        // Stream aggregate outputs to disk. Do not hold the entire decompilation
+        // and a second Assembly copy in memory at the same time.
+        File(outputDirectory, "nes-pseudocode.c").bufferedWriter(Charsets.UTF_8).use { writer ->
+            writer.appendLine("/* DecompileKIX · reachable NES pseudo-C; not original source recovery. */")
+            writer.appendLine("#include \"nes-pseudocode.h\"")
+            writer.newLine()
+            if (result.functions.isEmpty()) {
+                writer.appendLine("/* No reachable function was mapped from the cartridge vectors. */")
+            } else {
+                result.functions.forEach { function ->
+                    writer.append(renderFunction(function, result, symbols))
+                }
+            }
+        }
+
+        File(outputDirectory, "nes-reachable-assembly.asm").bufferedWriter(Charsets.UTF_8).use { writer ->
+            writer.appendLine("; DecompileKIX · reachable NES Assembly grouped by function")
+            writer.newLine()
+            result.functions.forEach { function ->
+                val friendly = functionName(function, result)
+                val stem = safeFileName(friendly + "_" + function.id.lowercase(Locale.ROOT))
+                File(functionRoot, stem + ".c").bufferedWriter(Charsets.UTF_8).use { functionWriter ->
+                    functionWriter.append("#include \"../nes-pseudocode.h\"\n\n")
+                    functionWriter.append(renderFunction(function, result, symbols))
+                }
+                val asm = renderFunctionAssembly(function, friendly)
+                File(functionRoot, stem + ".asm").writeText(asm, Charsets.UTF_8)
+                writer.append(asm.trimEnd()).appendLine().newLine()
+            }
+        }
 
         result.functions.map { it.bank }.distinct().sorted().forEach { bank ->
             val bankFunctions = result.functions.filter { it.bank == bank }
             File(outputDirectory, "nes-pseudocode-bank-" + bank.toString().padStart(2, '0') + ".c")
-                .writeText(buildString {
-                    appendLine("#include \"nes-pseudocode.h\"")
-                    appendLine()
-                    bankFunctions.forEach { append(renderFunction(it, result, symbols)) }
-                }, Charsets.UTF_8)
-            val bankAsm = buildString {
-                appendLine("; Reachable Assembly for physical PRG bank " + bank)
-                bankFunctions.forEach { function ->
-                    appendLine()
-                    appendLine("; " + functionName(function, result) + " / " + function.id)
-                    function.instructions.forEach { instruction ->
-                        append("0x").append(hex(instruction.address, 4)).append("  ")
-                            .append(instruction.bytes.joinToString(" ") { hex(it, 2) }.padEnd(8))
-                            .append("  ").append(instruction.mnemonic)
-                            .append(if (instruction.operand.isBlank()) "" else " " + instruction.operand)
-                            .appendLine()
+                .bufferedWriter(Charsets.UTF_8).use { writer ->
+                    writer.appendLine("#include \"nes-pseudocode.h\"")
+                    writer.newLine()
+                    bankFunctions.forEach { function ->
+                        writer.append(renderFunction(function, result, symbols))
                     }
                 }
-            }
+
             File(outputDirectory, "nes-reachable-bank-" + bank.toString().padStart(2, '0') + ".asm")
-                .writeText(bankAsm, Charsets.UTF_8)
+                .bufferedWriter(Charsets.UTF_8).use { writer ->
+                    writer.appendLine("; Reachable Assembly for physical PRG bank " + bank)
+                    bankFunctions.forEach { function ->
+                        writer.newLine()
+                        writer.appendLine("; " + functionName(function, result) + " / " + function.id)
+                        function.instructions.forEach { instruction ->
+                            writer.append("0x").append(hex(instruction.address, 4)).append("  ")
+                                .append(instruction.bytes.joinToString(" ") { hex(it, 2) }.padEnd(8))
+                                .append("  ").append(instruction.mnemonic)
+                                .append(if (instruction.operand.isBlank()) "" else " " + instruction.operand)
+                                .appendLine()
+                        }
+                    }
+                }
         }
 
         File(outputDirectory, "nes-pseudocode-index.txt").writeText(buildString {
