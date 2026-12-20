@@ -635,6 +635,16 @@ internal object PsxMipsAnalyzer {
         val out = StringBuilder()
         out.appendLine("/* " + name + " @ 0x" + hex(function.address) + " | " + sourceRole + " */")
         out.appendLine("void psx_fn_" + hex(function.address) + "(psx_cpu_t *cpu) {")
+
+        fun emitDelaySlot(instruction: Instruction) {
+            val delayAddress = (instruction.address + 4L) and ADDRESS_MASK
+            val delay = byAddress[delayAddress]
+            if (delay != null && emitted.add(delayAddress)) {
+                out.append("    /* R3000 delay slot: 0x").append(hex(delayAddress)).appendLine(" */")
+                out.append("    ").append(renderBasicOperation(delay)).appendLine()
+            }
+        }
+
         var index = 0
         while (index < ordered.size) {
             val instruction = ordered[index]
@@ -644,17 +654,21 @@ internal object PsxMipsAnalyzer {
             }
             out.append("L_").append(hex(instruction.address)).appendLine(":")
             if (instruction.flow != FlowKind.NONE) {
-                val delayAddress = (instruction.address + 4L) and ADDRESS_MASK
-                val delay = byAddress[delayAddress]
-                if (delay != null && emitted.add(delayAddress)) {
-                    out.append("    /* R3000 delay slot: 0x").append(hex(delayAddress)).appendLine(" */")
-                    out.append("    ").append(renderBasicOperation(delay)).appendLine()
-                }
                 val fallthrough = (instruction.address + 8L) and ADDRESS_MASK
                 when (instruction.flow) {
                     FlowKind.CONDITIONAL -> {
-                        val condition = renderBranchCondition(instruction)
-                        out.append("    if (").append(condition).appendLine(") {")
+                        // R3000 evaluates the branch predicate before executing
+                        // the delay-slot instruction. Save it before any slot writes.
+                        val branchFlag = "branch_taken_" + hex(instruction.address)
+                        out.append("    const int ").append(branchFlag).append(" = ")
+                            .append(renderBranchCondition(instruction)).appendLine(";")
+                        if (instruction.mnemonic == "bltzal" || instruction.mnemonic == "bgezal") {
+                            out.append("    if (").append(branchFlag)
+                                .append(") psx_set_reg(cpu, 31, UINT32_C(0x")
+                                .append(hex(fallthrough)).appendLine("));")
+                        }
+                        emitDelaySlot(instruction)
+                        out.append("    if (").append(branchFlag).appendLine(") {")
                         val target = instruction.target
                         if (target != null && byAddress.containsKey(target)) {
                             out.append("        goto L_").append(hex(target)).appendLine(";")
@@ -673,6 +687,10 @@ internal object PsxMipsAnalyzer {
                         }
                     }
                     FlowKind.CALL -> {
+                        // JAL writes the link register before the delay slot.
+                        out.append("    psx_set_reg(cpu, 31, UINT32_C(0x")
+                            .append(hex(fallthrough)).appendLine("));")
+                        emitDelaySlot(instruction)
                         val target = instruction.target
                         if (target != null && names.containsKey(target)) {
                             out.append("    psx_fn_").append(hex(target)).appendLine("(cpu);")
@@ -689,6 +707,7 @@ internal object PsxMipsAnalyzer {
                         }
                     }
                     FlowKind.JUMP -> {
+                        emitDelaySlot(instruction)
                         val target = instruction.target
                         if (target != null && byAddress.containsKey(target)) {
                             out.append("    goto L_").append(hex(target)).appendLine(";")
@@ -700,19 +719,31 @@ internal object PsxMipsAnalyzer {
                             out.appendLine("    return; /* unresolved jump target */")
                         }
                     }
-                    FlowKind.RETURN -> out.appendLine("    return;")
+                    FlowKind.RETURN -> {
+                        emitDelaySlot(instruction)
+                        out.appendLine("    return;")
+                    }
                     FlowKind.INDIRECT_JUMP -> {
-                        val rs = instruction.rs
-                        if (rs == 31) out.appendLine("    return; /* jr $ra */")
+                        // JR samples its target before the delay slot.
+                        val jumpTarget = "jump_target_" + hex(instruction.address)
+                        out.append("    const uint32_t ").append(jumpTarget)
+                            .append(" = psx_reg(cpu, ").append(instruction.rs).appendLine(");")
+                        emitDelaySlot(instruction)
+                        if (instruction.rs == 31) out.appendLine("    return; /* jr $ra */")
                         else {
-                            out.append("    psx_jump_register(cpu, psx_reg(cpu, ").append(rs).appendLine("));")
+                            out.append("    psx_jump_register(cpu, ").append(jumpTarget).appendLine(");")
                             out.appendLine("    return; /* dynamic jump target */")
                         }
                     }
                     FlowKind.INDIRECT_CALL -> {
+                        // JALR samples the target and writes rd before its delay slot.
+                        val jumpTarget = "call_target_" + hex(instruction.address)
+                        out.append("    const uint32_t ").append(jumpTarget)
+                            .append(" = psx_reg(cpu, ").append(instruction.rs).appendLine(");")
                         out.append("    psx_set_reg(cpu, ").append(instruction.rd)
-                            .append(", (uint32_t)0x").append(hex(fallthrough)).appendLine(");")
-                        out.append("    psx_call_indirect(cpu, psx_reg(cpu, ").append(instruction.rs).appendLine("));")
+                            .append(", UINT32_C(0x").append(hex(fallthrough)).appendLine("));")
+                        emitDelaySlot(instruction)
+                        out.append("    psx_call_indirect(cpu, ").append(jumpTarget).appendLine(");")
                         if (byAddress.containsKey(fallthrough)) {
                             out.append("    goto L_").append(hex(fallthrough)).appendLine(";")
                         } else {
@@ -1063,7 +1094,14 @@ internal object PsxMipsAnalyzer {
                 when {
                     copRs == 0 -> ins("mfc0", t + ", \$" + cop0Names.getOrElse(rd) { "C$rd" })
                     copRs == 4 -> ins("mtc0", t + ", \$" + cop0Names.getOrElse(rd) { "C$rd" })
-                    copRs == 16 && fn == 0x10 -> ins("rfe")
+                    copRs == 16 -> when (fn) {
+                        0x01 -> ins("tlbr")
+                        0x02 -> ins("tlbwi")
+                        0x06 -> ins("tlbwr")
+                        0x08 -> ins("tlbp")
+                        0x10 -> ins("rfe")
+                        else -> ins(".word", "0x" + hex(word) + " ; unknown COP0 operation")
+                    }
                     else -> ins(".word", "0x" + hex(word) + " ; COP0")
                 }
             }
@@ -1082,11 +1120,11 @@ internal object PsxMipsAnalyzer {
             0x2A -> ins("swl", "$t, $mem")
             0x2B -> ins("sw", "$t, $mem")
             0x2E -> ins("swr", "$t, $mem")
-            0x30 -> ins("ll", "$t, $mem")
+            0x30 -> ins("lwc0", "$t, $mem")
             0x31 -> ins("lwc1", "$t, $mem")
             0x32 -> ins("lwc2", "$t, $mem")
             0x33 -> ins("lwc3", "$t, $mem")
-            0x38 -> ins("sc", "$t, $mem")
+            0x38 -> ins("swc0", "$t, $mem")
             0x39 -> ins("swc1", "$t, $mem")
             0x3A -> ins("swc2", "$t, $mem")
             0x3B -> ins("swc3", "$t, $mem")
