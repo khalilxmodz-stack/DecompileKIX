@@ -656,20 +656,31 @@ internal object NesControlFlowAnalyzer {
                     val computedTarget = if (low != null && high != null) {
                         ((high shl 8) or low) + 1
                     } else null
-                    val computedLocation = computedTarget?.takeIf { it in 0x8000..0xFFFF }?.let {
-                        mapAddress(it, nextMapper)
-                    }
-                    if (computedLocation != null) {
-                        work.blocks[computedLocation.key] = BlockStart(computedLocation.bank, computedLocation.address)
-                        flowEdges.add(FlowEdge(task.functionId, location.bank, location.address,
-                            computedLocation.bank, computedLocation.address, "RTS_COMPUTED_JUMP"))
-                        tasks.addLast(FunctionTask(task.functionId,
-                            ExecutionState(computedLocation, nextMapper,
-                                nextCpu.copy(pushedBytes = pushed.dropLast(2)))))
-                        work.endReasons.add("RTS computed jump recovered from two known stack bytes (common RTS trampoline pattern).")
+                    val callerReturn = callSites[task.functionId]
+                        ?.firstOrNull { it.returnAddress == computedTarget }
+                    if (callerReturn != null) {
+                        work.endReasons.add("RTS returned through a modeled JSR stack frame.")
+                        addReturnEffect(
+                            task.functionId,
+                            nextMapper,
+                            nextCpu.copy(pushedBytes = pushed.dropLast(2))
+                        )
                     } else {
-                        work.endReasons.add("RTS return")
-                        addReturnEffect(task.functionId, nextMapper, nextCpu)
+                        val computedLocation = computedTarget?.takeIf { it in 0x8000..0xFFFF }?.let {
+                            mapAddress(it, nextMapper)
+                        }
+                        if (computedLocation != null) {
+                            work.blocks[computedLocation.key] = BlockStart(computedLocation.bank, computedLocation.address)
+                            flowEdges.add(FlowEdge(task.functionId, location.bank, location.address,
+                                computedLocation.bank, computedLocation.address, "RTS_COMPUTED_JUMP"))
+                            tasks.addLast(FunctionTask(task.functionId,
+                                ExecutionState(computedLocation, nextMapper,
+                                    nextCpu.copy(pushedBytes = pushed.dropLast(2)))))
+                            work.endReasons.add("RTS computed jump recovered from two known stack bytes (common RTS trampoline pattern).")
+                        } else {
+                            work.endReasons.add("RTS return")
+                            addReturnEffect(task.functionId, nextMapper, nextCpu)
+                        }
                     }
                 }
                 mnemonic == "RTI" -> work.endReasons.add("RTI interrupt return")
@@ -710,7 +721,14 @@ internal object NesControlFlowAnalyzer {
                         work.endReasons.add("JSR target 0x" + hex(destinationAddress ?: 0, 4) +
                             " could not be mapped using the active PRG bank registers.")
                     } else {
-                        val calleeId = addTask(destination, nextMapper, nextCpu, "JSR from " + task.functionId +
+                        // 6502 JSR pushes the address of its last operand byte (high then low).
+                        // RTS increments the popped address, yielding the fall-through PC.
+                        val pushedReturnAddress = (fallthrough - 1) and 0xFFFF
+                        val returnStack = (nextCpu.pushedBytes +
+                            ((pushedReturnAddress ushr 8) and 0xFF) +
+                            (pushedReturnAddress and 0xFF)).takeLast(16)
+                        val calleeCpu = nextCpu.copy(pushedBytes = returnStack)
+                        val calleeId = addTask(destination, nextMapper, calleeCpu, "JSR from " + task.functionId +
                             " at 0x" + hex(location.address, 4))
                         val mapping = when (mapper) {
                             2 -> if (destinationAddress!! < 0xC000) "UxROM active bank " + (nextMapper.uxromBank ?: "unknown") else "UxROM fixed upper bank"
