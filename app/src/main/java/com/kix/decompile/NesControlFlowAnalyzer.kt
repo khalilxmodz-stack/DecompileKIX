@@ -1051,49 +1051,64 @@ internal object NesControlFlowAnalyzer {
             }
         }
 
-        File(outputDirectory, "nes-control-flow.json").writeText(buildString {
-            append("{\n")
-            append("  \"mapper\": ").append(result.mapper).append(",\n")
-            append("  \"scannedBytes\": ").append(result.scannedBytes).append(",\n")
-            append("  \"bankCount\": ").append(result.bankCount).append(",\n")
-            append("  \"functionCount\": ").append(result.functions.size).append(",\n")
-            append("  \"callCount\": ").append(result.callEdges.size).append(",\n")
-            append("  \"entries\": [")
-            append(result.entries.joinToString(",") { entry ->
-                "{\"name\":\"" + jsonEscape(entry.name) + "\",\"address\":" + entry.address +
-                    ",\"candidates\":[" + entry.candidates.joinToString(",") { loc ->
-                    "{\"bank\":" + loc.bank + ",\"address\":" + loc.address + "}"
-                } + "]}"
-            })
-            append("],\n")
-            append("  \"functions\": [")
-            append(result.functions.joinToString(",") { function ->
-                "{\"id\":\"" + jsonEscape(function.id) + "\",\"name\":\"" +
-                    jsonEscape(functionName(function, result)) + "\",\"bank\":" + function.bank +
-                    ",\"startAddress\":" + function.startAddress +
-                    ",\"instructionCount\":" + function.instructions.size +
-                    ",\"blockCount\":" + function.blocks.size + "}"
-            })
-            append("],\n")
-            append("  \"calls\": [")
-            append(result.callEdges.joinToString(",") { edge ->
-                "{\"caller\":\"" + jsonEscape(edge.callerId) + "\",\"callee\":\"" +
-                    jsonEscape(edge.calleeId) + "\",\"targetAddress\":" + edge.targetAddress +
-                    ",\"targetBank\":" + edge.targetBank + "}"
-            })
-            append("],\n")
-            append("  \"bankSwitches\": [")
-            append(result.bankSwitches.joinToString(",") { event ->
-                "{\"instructionAddress\":" + event.instructionAddress +
-                    ",\"registerAddress\":" + event.registerAddress +
-                    ",\"value\":" + (event.value ?: -1) +
-                    ",\"selectedBank\":" + (event.selectedBank ?: -1) + "}"
-            })
-            append("],\n")
-            append("  \"warnings\": [")
-            append(result.warnings.joinToString(",") { "\"" + jsonEscape(it) + "\"" })
-            append("]\n}\n")
-        }, Charsets.UTF_8)
+        File(outputDirectory, "nes-control-flow.json").bufferedWriter(Charsets.UTF_8).use { out ->
+            out.appendLine("{")
+            out.appendLine("  \"mapper\": " + result.mapper + ",")
+            out.appendLine("  \"scannedBytes\": " + result.scannedBytes + ",")
+            out.appendLine("  \"bankCount\": " + result.bankCount + ",")
+            out.appendLine("  \"functionCount\": " + result.functions.size + ",")
+            out.appendLine("  \"callCount\": " + result.callEdges.size + ",")
+            out.append("  \"entries\": [")
+            result.entries.forEachIndexed { index, entry ->
+                if (index > 0) out.append(",")
+                out.append("{\"name\":\"").append(jsonEscape(entry.name))
+                    .append("\",\"address\":").append(entry.address.toString())
+                    .append(",\"candidates\":[")
+                entry.candidates.forEachIndexed { candidateIndex, loc ->
+                    if (candidateIndex > 0) out.append(",")
+                    out.append("{\"bank\":").append(loc.bank.toString())
+                        .append(",\"address\":").append(loc.address.toString()).append("}")
+                }
+                out.append("]}")
+            }
+            out.appendLine("],")
+            out.append("  \"functions\": [")
+            result.functions.forEachIndexed { index, function ->
+                if (index > 0) out.append(",")
+                out.append("{\"id\":\"").append(jsonEscape(function.id))
+                    .append("\",\"name\":\"").append(jsonEscape(functionName(function, result)))
+                    .append("\",\"bank\":").append(function.bank.toString())
+                    .append(",\"startAddress\":").append(function.startAddress.toString())
+                    .append(",\"instructionCount\":").append(function.instructions.size.toString())
+                    .append(",\"blockCount\":").append(function.blocks.size.toString()).append("}")
+            }
+            out.appendLine("],")
+            out.append("  \"calls\": [")
+            result.callEdges.forEachIndexed { index, edge ->
+                if (index > 0) out.append(",")
+                out.append("{\"caller\":\"").append(jsonEscape(edge.callerId))
+                    .append("\",\"callee\":\"").append(jsonEscape(edge.calleeId))
+                    .append("\",\"targetAddress\":").append(edge.targetAddress.toString())
+                    .append(",\"targetBank\":").append(edge.targetBank.toString()).append("}")
+            }
+            out.appendLine("],")
+            out.append("  \"bankSwitches\": [")
+            result.bankSwitches.forEachIndexed { index, event ->
+                if (index > 0) out.append(",")
+                out.append("{\"instructionAddress\":").append(event.instructionAddress.toString())
+                    .append(",\"registerAddress\":").append(event.registerAddress.toString())
+                    .append(",\"value\":").append((event.value ?: -1).toString())
+                    .append(",\"selectedBank\":").append((event.selectedBank ?: -1).toString()).append("}")
+            }
+            out.appendLine("],")
+            out.append("  \"warnings\": [")
+            result.warnings.forEachIndexed { index, warning ->
+                if (index > 0) out.append(",")
+                out.append("\"").append(jsonEscape(warning)).append("\"")
+            }
+            out.appendLine("]")
+            out.appendLine("}")
+        }
     }
 
     private fun writeSymbolHeader(result: Result, outputDirectory: File) {
