@@ -73,6 +73,358 @@ internal object PsxMipsAnalyzer {
             ((bytes[offset + 2].toLong() and 0xFF) shl 16) or
             ((bytes[offset + 3].toLong() and 0xFF) shl 24)
 
+    fun analyze(
+        inputName: String,
+        outputDirectory: File,
+        bytes: ByteArray,
+        loadAddress: Long,
+        initialPc: Long,
+        initialGp: Long,
+        initialSp: Long,
+        sourceRole: String = "MAIN_EXECUTABLE",
+        signatureRoots: List<File> = emptyList()
+    ): String {
+        require(bytes.size >= 4) { "PS-X EXE payload is too small to contain a MIPS instruction." }
+        if (!outputDirectory.exists() && !outputDirectory.mkdirs()) {
+            error("Could not create PS1 analysis output directory.")
+        }
+        val endAddress = (loadAddress + bytes.size.toLong()) and ADDRESS_MASK
+        fun containsAddress(address: Long): Boolean =
+            address >= loadAddress && address + 4L <= endAddress &&
+                ((address - loadAddress) and 3L) == 0L
+
+        val instructionCache = HashMap<Long, Instruction>()
+        fun decode(address: Long): Instruction? {
+            if (!containsAddress(address)) return null
+            instructionCache[address]?.let { return it }
+            val offset = (address - loadAddress).toInt()
+            val instruction = decodeWord(address, offset, readWord(bytes, offset))
+            instructionCache[address] = instruction
+            return instruction
+        }
+
+        val signatureScan = PsyqSignatureDatabase.scan(bytes, loadAddress, signatureRoots)
+        val symbols = LinkedHashMap<Long, String>()
+        signatureScan.symbols.forEach { (address, name) -> symbols[address] = name }
+        val psyqFunctionNames = LinkedHashMap<Long, String>()
+        signatureScan.functionEntries.forEach { (address, name) -> psyqFunctionNames[address] = name }
+
+        val functions = LinkedHashMap<Long, FunctionWork>()
+        val functionQueue = ArrayDeque<Long>()
+        val queuedFunctions = HashSet<Long>()
+        val callEdges = LinkedHashSet<CallEdge>()
+        val flowEdges = LinkedHashSet<FlowEdge>()
+        val delaySlots = HashSet<Long>()
+        val warnings = LinkedHashSet<String>()
+        var expandedInstructions = 0
+        var functionLimitHit = false
+        var instructionLimitHit = false
+
+        fun addFunction(address: Long, root: String): Boolean {
+            if (!containsAddress(address)) return false
+            var work = functions[address]
+            if (work == null) {
+                if (functions.size >= MAX_FUNCTIONS) {
+                    functionLimitHit = true
+                    return false
+                }
+                work = FunctionWork(address)
+                functions[address] = work
+            }
+            work.roots.add(root)
+            if (queuedFunctions.add(address)) functionQueue.addLast(address)
+            return true
+        }
+
+        if (!containsAddress(initialPc)) {
+            warnings.add(
+                "PC0 0x" + hex(initialPc) + " is outside the loaded image 0x" +
+                    hex(loadAddress) + "..0x" + hex(endAddress) +
+                    " or is not four-byte aligned."
+            )
+        } else {
+            addFunction(initialPc, "PS-X EXE PC0 / MAIN ENTRY")
+        }
+
+        // PsyQ signature labels can identify functions that are present but not
+        // called from the primary entry path.
+        psyqFunctionNames.keys.forEach { address ->
+            addFunction(address, "PsyQ signature match")
+        }
+
+        fun addInstruction(work: FunctionWork, instruction: Instruction) {
+            if (work.instructions.putIfAbsent(instruction.address, instruction) == null) {
+                expandedInstructions++
+            }
+        }
+
+        fun drainFunctionQueue() {
+            while (functionQueue.isNotEmpty() && expandedInstructions < MAX_REACHABLE_INSTRUCTIONS) {
+                val start = functionQueue.removeFirst()
+                queuedFunctions.remove(start)
+                val work = functions[start] ?: continue
+                val pending = ArrayDeque<Long>()
+                val visited = HashSet<Long>()
+                pending.addLast(start)
+                while (pending.isNotEmpty() && expandedInstructions < MAX_REACHABLE_INSTRUCTIONS) {
+                    var pc = pending.removeFirst() and ADDRESS_MASK
+                    while (containsAddress(pc) && visited.add(pc)) {
+                        val instruction = decode(pc) ?: break
+                        addInstruction(work, instruction)
+                        val next = (pc + 4L) and ADDRESS_MASK
+                        val afterDelay = (pc + 8L) and ADDRESS_MASK
+
+                        when (instruction.flow) {
+                            FlowKind.CONDITIONAL -> {
+                                val delay = decode(next)
+                                if (delay != null) {
+                                    addInstruction(work, delay)
+                                    delaySlots.add(next)
+                                    flowEdges.add(FlowEdge(pc, next, "BRANCH_DELAY_SLOT"))
+                                    if (delay.flow != FlowKind.NONE) {
+                                        warnings.add("Control-transfer instruction in delay slot at 0x" + hex(next) + " is architecturally unpredictable.")
+                                    }
+                                } else {
+                                    work.endReasons.add("Branch at 0x" + hex(pc) + " has no readable delay slot.")
+                                }
+                                val target = instruction.target
+                                if (target != null && containsAddress(target)) {
+                                    work.blocks.add(target)
+                                    pending.addLast(target)
+                                    flowEdges.add(FlowEdge(next, target, "TAKEN_AFTER_DELAY_SLOT"))
+                                } else {
+                                    flowEdges.add(FlowEdge(next, target, "TAKEN_EXTERNAL_OR_UNMAPPED"))
+                                }
+                                if (containsAddress(afterDelay)) {
+                                    work.blocks.add(afterDelay)
+                                    pending.addLast(afterDelay)
+                                    flowEdges.add(FlowEdge(next, afterDelay, "FALLTHROUGH_AFTER_DELAY_SLOT"))
+                                }
+                                break
+                            }
+                            FlowKind.CALL -> {
+                                val delay = decode(next)
+                                if (delay != null) {
+                                    addInstruction(work, delay)
+                                    delaySlots.add(next)
+                                    flowEdges.add(FlowEdge(pc, next, "CALL_DELAY_SLOT"))
+                                    if (delay.flow != FlowKind.NONE) {
+                                        warnings.add("Control-transfer instruction in delay slot at 0x" + hex(next) + " is architecturally unpredictable.")
+                                    }
+                                }
+                                val target = instruction.target
+                                if (target != null) {
+                                    callEdges.add(CallEdge(pc, target, start))
+                                    if (containsAddress(target)) addFunction(target, "JAL from 0x" + hex(pc))
+                                }
+                                if (containsAddress(afterDelay)) {
+                                    work.blocks.add(afterDelay)
+                                    pending.addLast(afterDelay)
+                                    flowEdges.add(FlowEdge(next, afterDelay, "CALL_CONTINUATION_AFTER_DELAY_SLOT"))
+                                }
+                                break
+                            }
+                            FlowKind.JUMP -> {
+                                val delay = decode(next)
+                                if (delay != null) {
+                                    addInstruction(work, delay)
+                                    delaySlots.add(next)
+                                    flowEdges.add(FlowEdge(pc, next, "JUMP_DELAY_SLOT"))
+                                    if (delay.flow != FlowKind.NONE) {
+                                        warnings.add("Control-transfer instruction in delay slot at 0x" + hex(next) + " is architecturally unpredictable.")
+                                    }
+                                }
+                                val target = instruction.target
+                                if (target != null && containsAddress(target)) {
+                                    work.blocks.add(target)
+                                    pending.addLast(target)
+                                    flowEdges.add(FlowEdge(next, target, "JUMP_AFTER_DELAY_SLOT"))
+                                } else {
+                                    flowEdges.add(FlowEdge(next, target, "JUMP_EXTERNAL_OR_UNMAPPED"))
+                                    work.endReasons.add("Direct jump leaves the loaded PS-X EXE image.")
+                                }
+                                break
+                            }
+                            FlowKind.RETURN -> {
+                                val delay = decode(next)
+                                if (delay != null) {
+                                    addInstruction(work, delay)
+                                    delaySlots.add(next)
+                                    flowEdges.add(FlowEdge(pc, next, "RETURN_DELAY_SLOT"))
+                                }
+                                work.endReasons.add("jr $ra return (delay slot included).")
+                                break
+                            }
+                            FlowKind.INDIRECT_JUMP -> {
+                                val delay = decode(next)
+                                if (delay != null) {
+                                    addInstruction(work, delay)
+                                    delaySlots.add(next)
+                                    flowEdges.add(FlowEdge(pc, next, "INDIRECT_JUMP_DELAY_SLOT"))
+                                }
+                                work.endReasons.add("Indirect register jump at 0x" + hex(pc) + " could not be statically resolved.")
+                                flowEdges.add(FlowEdge(next, null, "INDIRECT_JUMP_UNRESOLVED"))
+                                break
+                            }
+                            FlowKind.INDIRECT_CALL -> {
+                                val delay = decode(next)
+                                if (delay != null) {
+                                    addInstruction(work, delay)
+                                    delaySlots.add(next)
+                                    flowEdges.add(FlowEdge(pc, next, "INDIRECT_CALL_DELAY_SLOT"))
+                                }
+                                work.endReasons.add("jalr at 0x" + hex(pc) + " has a dynamic target.")
+                                if (containsAddress(afterDelay)) pending.addLast(afterDelay)
+                                break
+                            }
+                            FlowKind.NONE -> pc = next
+                        }
+                    }
+                }
+            }
+        }
+
+        drainFunctionQueue()
+
+        // Recover likely unreferenced functions from the usual stack-frame prologue:
+        // addiu sp,sp,-N followed by sw ra,offset(sp) within four instructions.
+        val reachedStarts = HashSet<Long>()
+        functions.values.forEach { work -> reachedStarts.addAll(work.instructions.keys) }
+        var prologueCandidates = 0
+        var offset = 0
+        while (offset + 20 <= bytes.size && prologueCandidates < MAX_PROLOGUE_CANDIDATES &&
+            functions.size < MAX_FUNCTIONS
+        ) {
+            val word = readWord(bytes, offset)
+            val op = ((word ushr 26) and 0x3F).toInt()
+            val rs = ((word ushr 21) and 31).toInt()
+            val rt = ((word ushr 16) and 31).toInt()
+            val imm = (word and 0xFFFF).toInt().toShort().toInt()
+            if (op == 0x09 && rs == 29 && rt == 29 && imm < 0) {
+                var savesRa = false
+                var invalidated = false
+                for (lookAhead in 1..4) {
+                    val nextWord = readWord(bytes, offset + lookAhead * 4)
+                    val nextOp = ((nextWord ushr 26) and 0x3F).toInt()
+                    val nextRs = ((nextWord ushr 21) and 31).toInt()
+                    val nextRt = ((nextWord ushr 16) and 31).toInt()
+                    if (nextOp == 0x2B && nextRs == 29 && nextRt == 31) {
+                        savesRa = true
+                        break
+                    }
+                    if (nextOp in setOf(0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x01)) {
+                        invalidated = true
+                        break
+                    }
+                }
+                val address = (loadAddress + offset.toLong()) and ADDRESS_MASK
+                if (savesRa && !invalidated && address !in reachedStarts && address !in psyqFunctionNames) {
+                    if (addFunction(address, "Unreferenced stack-frame prologue candidate")) {
+                        prologueCandidates++
+                    }
+                }
+            }
+            offset += 4
+        }
+        if (prologueCandidates > 0) drainFunctionQueue()
+
+        if (functionLimitHit) warnings.add("Function safety limit reached; additional roots were omitted.")
+        if (expandedInstructions >= MAX_REACHABLE_INSTRUCTIONS) {
+            instructionLimitHit = true
+            warnings.add("Reachable instruction safety limit reached; some paths remain unexpanded.")
+        }
+        if ((bytes.size and 3) != 0) warnings.add("Trailing non-instruction bytes were preserved in the raw payload.")
+
+        val sourceTag = if (sourceRole.contains("OVERLAY", true)) "OVERLAY" else "MAIN"
+        val sourceColor = if (sourceTag == "OVERLAY") "ORANGE" else "GREEN"
+        val functionNames = LinkedHashMap<Long, String>()
+        functions.keys.forEach { address ->
+            functionNames[address] = psyqFunctionNames[address] ?: ("sub_" + hex(address))
+        }
+
+        writeFullDisassembly(
+            File(outputDirectory, "psx-disassembly.asm"),
+            bytes, loadAddress, functions, delaySlots, functionNames, symbols, instructionCache
+        )
+        writeFunctionOutputs(
+            outputDirectory, functions, functionNames, symbols, callEdges, flowEdges, delaySlots, sourceRole
+        )
+        writeCallGraph(outputDirectory, functions, functionNames, callEdges)
+        writeOverlayEvents(outputDirectory, bytes, loadAddress, functions, functionNames, callEdges, sourceRole)
+        writePsyqMap(outputDirectory, signatureScan, symbols, functionNames)
+        writeControlFlowJson(
+            outputDirectory, functions, functionNames, callEdges, flowEdges,
+            delaySlots, sourceRole, signatureScan
+        )
+
+        File(outputDirectory, "psx-function-report.txt").bufferedWriter(Charsets.UTF_8).use { out ->
+            out.appendLine("DecompileKIX · PS1 R3000A FUNCTION REPORT")
+            out.appendLine("Input: " + inputName)
+            out.appendLine("Source role: " + sourceRole + " [" + sourceColor + "]")
+            out.appendLine("Loaded image: 0x" + hex(loadAddress) + " - 0x" + hex(endAddress))
+            out.appendLine("Initial PC: 0x" + hex(initialPc) + "; initial GP: 0x" + hex(initialGp))
+            out.appendLine("Initial SP: 0x" + hex(initialSp))
+            out.appendLine("Functions: " + functions.size)
+            out.appendLine("Reachable unique instructions: " + reachedStarts.size)
+            out.appendLine("Call edges: " + callEdges.size)
+            out.appendLine("Control-flow edges: " + flowEdges.size)
+            out.appendLine("Branch delay slot addresses: " + delaySlots.size)
+            out.appendLine("Unreferenced prologue candidates: " + prologueCandidates)
+            out.appendLine("PsyQ signatures loaded: " + signatureScan.patternCount)
+            out.appendLine("PsyQ signature matches: " + signatureScan.matches)
+            out.appendLine()
+            out.appendLine("FUNCTIONS")
+            functions.values.sortedBy { it.address }.forEach { function ->
+                val name = functionNames[function.address] ?: ("sub_" + hex(function.address))
+                out.append(name).append("  0x").append(hex(function.address))
+                    .append("  ").append(function.instructions.size.toString())
+                    .append(" instruction(s)  [").append(sourceTag).append(" / ").append(sourceColor).appendLine("]")
+                if (function.roots.isNotEmpty()) out.appendLine("    roots: " + function.roots.joinToString("; "))
+                if (function.endReasons.isNotEmpty()) out.appendLine("    ends: " + function.endReasons.joinToString("; "))
+                callEdges.filter { it.caller == function.address }.forEach { edge ->
+                    val targetName = functionNames[edge.target] ?: symbols[edge.target] ?: ("sub_" + hex(edge.target))
+                    out.appendLine("    call: " + targetName + " @ 0x" + hex(edge.from))
+                }
+            }
+            if (warnings.isNotEmpty()) {
+                out.appendLine()
+                out.appendLine("WARNINGS")
+                warnings.forEach { out.appendLine("- " + it) }
+            }
+        }
+
+        File(outputDirectory, "psx-analysis.txt").writeText(buildString {
+            appendLine("DecompileKIX · PLAYSTATION 1 / PS-X EXE")
+            appendLine("CPU: MIPS R3000A (32-bit little-endian, fixed 4-byte instructions)")
+            appendLine("Input: " + inputName)
+            appendLine("Source role: " + sourceRole + " [" + sourceColor + "]")
+            appendLine("Initial PC (PC0): 0x" + hex(initialPc))
+            appendLine("Initial GP (GP0): 0x" + hex(initialGp))
+            appendLine("Text/load address: 0x" + hex(loadAddress))
+            appendLine("Text bytes: " + bytes.size)
+            appendLine("Loaded range: 0x" + hex(loadAddress) + " - 0x" + hex(endAddress))
+            appendLine("Initial SP: 0x" + hex(initialSp))
+            appendLine("Instruction alignment: fixed four-byte MIPS words")
+            appendLine("Branch delay slots: modeled and marked in Assembly and CFG")
+            appendLine("GTE: named COP2 geometry commands decoded directly")
+            appendLine("Functions: " + functions.size)
+            appendLine("Reachable instructions: " + reachedStarts.size)
+            appendLine("Prologue candidates: " + prologueCandidates)
+            appendLine("PsyQ signatures: " + signatureScan.matches + " match(es) from " + signatureScan.patternCount + " loaded pattern(s)")
+            appendLine("Outputs: psx-disassembly.asm, psx-reachable-assembly.asm, psx-pseudocode.c, psx-call-graph.txt")
+            appendLine("More: psx-function-report.txt, psx-control-flow.json, psx-psyq-symbols.txt, psx-overlay-events.txt")
+            appendLine("Source color legend: MAIN=GREEN; OVERLAY=ORANGE.")
+            appendLine("Raw executable payload remains in psx-text.bin.")
+            appendLine("The output is an instruction-level reconstruction, not original source code.")
+            if (instructionLimitHit) appendLine("WARNING: traversal stopped at the configured instruction safety limit.")
+            warnings.forEach { appendLine("WARNING: " + it) }
+        }, Charsets.UTF_8)
+
+        return "PS1 MIPS analysis complete: " + functions.size + " function(s), " +
+            reachedStarts.size + " reachable instruction(s), " + delaySlots.size +
+            " delay slot(s), " + signatureScan.matches + " PsyQ match(es)."
+    }
+
     private fun decodeWord(address: Long, offset: Int, word: Long): Instruction {
         val op = ((word ushr 26) and 0x3F).toInt()
         val rs = ((word ushr 21) and 31).toInt()
