@@ -82,7 +82,8 @@ internal object PsxMipsAnalyzer {
         initialGp: Long,
         initialSp: Long,
         sourceRole: String = "MAIN_EXECUTABLE",
-        signatureRoots: List<File> = emptyList()
+        signatureRoots: List<File> = emptyList(),
+        onProgress: ((String, Int, Int) -> Unit)? = null
     ): String {
         require(bytes.size >= 4) { "PS-X EXE payload is too small to contain a MIPS instruction." }
         if (!outputDirectory.exists() && !outputDirectory.mkdirs()) {
@@ -103,7 +104,9 @@ internal object PsxMipsAnalyzer {
             return instruction
         }
 
+        onProgress?.invoke("Loading and matching PsyQ signatures", 0, 1)
         val signatureScan = PsyqSignatureDatabase.scan(bytes, loadAddress, signatureRoots)
+        onProgress?.invoke("PsyQ signature scan complete", 1, 1)
         val symbols = LinkedHashMap<Long, String>()
         signatureScan.symbols.forEach { (address, name) -> symbols[address] = name }
         val psyqFunctionNames = LinkedHashMap<Long, String>()
@@ -117,6 +120,7 @@ internal object PsxMipsAnalyzer {
         val delaySlots = HashSet<Long>()
         val warnings = LinkedHashSet<String>()
         var expandedInstructions = 0
+        var nextProgressUpdate = 512
         var functionLimitHit = false
         var instructionLimitHit = false
 
@@ -155,6 +159,13 @@ internal object PsxMipsAnalyzer {
         fun addInstruction(work: FunctionWork, instruction: Instruction) {
             if (work.instructions.putIfAbsent(instruction.address, instruction) == null) {
                 expandedInstructions++
+                if (expandedInstructions >= nextProgressUpdate) {
+                    if (Thread.currentThread().isInterrupted) {
+                        throw InterruptedException("PS1 analysis cancelled; the original EXE and existing reports were preserved.")
+                    }
+                    onProgress?.invoke("Tracing PS1 MIPS R3000A control flow", expandedInstructions, MAX_REACHABLE_INSTRUCTIONS)
+                    nextProgressUpdate = expandedInstructions + 512
+                }
             }
         }
 
@@ -342,13 +353,16 @@ internal object PsxMipsAnalyzer {
             functionNames[address] = psyqFunctionNames[address] ?: ("sub_" + hex(address))
         }
 
+        onProgress?.invoke("Writing full MIPS Assembly listing", expandedInstructions, MAX_REACHABLE_INSTRUCTIONS)
         writeFullDisassembly(
             File(outputDirectory, "psx-disassembly.asm"),
             bytes, loadAddress, functions, delaySlots, functionNames, symbols, instructionCache
         )
+        onProgress?.invoke("Writing function Assembly and pseudo-C", expandedInstructions, MAX_REACHABLE_INSTRUCTIONS)
         writeFunctionOutputs(
             outputDirectory, functions, functionNames, symbols, callEdges, flowEdges, delaySlots, sourceRole
         )
+        onProgress?.invoke("Writing call graph and overlay reports", expandedInstructions, MAX_REACHABLE_INSTRUCTIONS)
         writeCallGraph(outputDirectory, functions, functionNames, callEdges)
         writeOverlayEvents(outputDirectory, bytes, functions, functionNames, callEdges, sourceRole)
         writePsyqMap(outputDirectory, signatureScan, symbols, functionNames)
@@ -420,6 +434,7 @@ internal object PsxMipsAnalyzer {
             warnings.forEach { appendLine("WARNING: " + it) }
         }, Charsets.UTF_8)
 
+        onProgress?.invoke("PS1 MIPS analysis complete", expandedInstructions, MAX_REACHABLE_INSTRUCTIONS)
         return "PS1 MIPS analysis complete: " + functions.size + " function(s), " +
             reachedStarts.size + " reachable instruction(s), " + delaySlots.size +
             " delay slot(s), " + signatureScan.matches + " PsyQ match(es)."
