@@ -162,7 +162,7 @@ internal object ConsoleRomAnalyzer {
         val chrName = chr?.name ?: "CHR RAM/no CHR-ROM"
         val asm = File(out, "nes-prg-disassembly.asm")
         // Vector-based tracing determines the instruction boundaries before Assembly is written.
-       val pseudoCMessage = NesPseudoCDecompiler.generate(asm, out)
+
         val vectorBytes = ByteArray(6)
         if (prgSize >= 6) {
             raf.seek(prgOffset + prgSize - 6)
