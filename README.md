@@ -2,7 +2,7 @@
 
 DecompileKIX is an Android reverse-engineering workspace. Each imported file gets an isolated project, the original is preserved in `input/`, and analysis engines write output under `output/`.
 
-## Current features (0.9.3)
+## Current features (0.9.4)
 
 - Modern dark Jetpack Compose interface and Android document-picker import.
 - Isolated project folder and persistent metadata for each imported file.
@@ -11,13 +11,46 @@ DecompileKIX is an Android reverse-engineering workspace. Each imported file get
 - ISO 9660 inspection and extraction, including SYSTEM.CNF / BOOT2 and IRX inventory.
 - ELF32 / ELF64 metadata, segments, sections, symbols and CRC analysis.
 - **PS2 VU Micro Mode**: VIF MPG candidate extraction, paired Upper/Lower VU disassembly and retained raw microprogram binaries. It is skipped automatically for discs containing a PS-X EXE; the VU action is hidden for detected PS1 projects.
-- **NES iNES / NES 2.0**: mapper-aware PRG control-flow analysis (NROM, CNROM, UxROM, MMC1, MMC3, AxROM), indirect-JMP and RTS-trampoline recovery when state is known, code/data/text/pointer-table candidate maps, PPU/APU/RAM symbols, function-oriented C/ASM, and raw Assembly preservation.
+- **NES iNES / NES 2.0**: mapper-aware PRG control-flow analysis (NROM, CNROM, UxROM, MMC1, MMC3, AxROM), joined abstract states to reduce path explosion, heuristic recovery of indirect JMP / RTS jump-table targets, unique instruction counts and byte-coverage classification, project-local RAM symbol overrides, loop-structured pseudo-C beside the faithful instruction-level C lift, and palette-neutral CHR 2bpp PNG tile atlases.
 - **PlayStation 1 PS-X EXE**: PC0/GP0/T_ADDR/T_SIZE analysis, PC0-led R3000A/MIPS-I control flow, branch-delay-slot-aware traversal, corrected COP0/COP load-store decoding, named GTE commands, stronger function discovery and function/call-graph reports. Assembly has local branch labels and the C lift preserves key R3000 branch/link/delay-slot ordering.
 - **PsyQ naming**: optional wildcard-aware signatures read from the project input/psyq-signatures folder. Top-level routine names and optional labels are matched; no third-party signature corpus is bundled.
 - **PS1 disc boot flow**: ISO/BIN/CUE with 2048-byte or raw 2352-byte sectors, SYSTEM.CNF BOOT resolution, automatic boot executable priority, PS1/PS2 scanner separation and separate labels for additional executable/overlay candidates.
 - Compact Capstone MIPS libraries are built for `armeabi-v7a` and `arm64-v8a` (these are app CPU ABIs, not the ELF target architecture).
 
 Workspace: `/storage/emulated/0/decompileKIX/FILES/`.
+
+### NES analysis improvements (0.9.4)
+
+The NES pass now joins abstract states that reach the same physical PC, mapper state and modeled return-stack context. Conflicting A/X/Y and RAM constants are widened to unknown instead of multiplying many equivalent paths. The per-function state ceiling is also raised; a ceiling warning is still reported when a path genuinely exceeds the bound.
+
+Indirect dispatch recovery scans indexed PRG references near unresolved indirect JMP / RTS sites. It tests little-endian word tables and paired low/high byte tables, and follows only candidates with multiple distinct executable-looking targets. Recovered case edges are labeled as **heuristic candidates**: the index base, mapper state and runtime case range must still be verified against the ROM or an execution trace. Unsupported or unproven paths remain unresolved rather than being silently treated as confirmed code.
+
+The original \`nes-pseudocode.c\` remains the instruction-oriented C lift for traceability. A separate \`nes-structured-pseudocode.c\` reconstructs conservative, single-entry backward loops as \`do/while\` and uses switch-like output for recovered X/Y indexed dispatches when possible. Irreducible control flow can still need \`goto\`; this is not recovery of the original game's C source. \`nes-structured-report.txt\` records how many loops were recognized and how many explicit gotos remain.
+
+Counts now distinguish unique physical instructions from function-local instruction references. \`nes-data-map.txt\` reports a union of code, referenced-data, ASCII and pointer-table candidate bytes, the remaining unclassified bytes, and approximate classified coverage. Candidate categories can overlap or contain false positives; this is not a claim that every classified byte is definitely code or data.
+
+The game-RAM map includes clearly marked analyst hints for \`$0770\` (game mode) and \`$0774\` (frame-related state). For a particular ROM, place an override file at \`input/nes-symbols.json\`:
+
+\`\`\`json
+{
+  "symbols": [
+    {
+      "address": "0x0770",
+      "name": "GAME_MODE",
+      "description": "Main game state"
+    },
+    {
+      "address": "0x0774",
+      "name": "FRAME_STATE",
+      "description": "Frame-related state"
+    }
+  ]
+}
+\`\`\`
+
+Overrides are names to aid analysis, not proof of type or meaning. \`nes-ram-inference.txt\` also summarizes read/write patterns and basic role candidates.
+
+For CHR-ROM cartridges, \`nes-chr-tiles/\` contains 16×16 tile PNG atlas pages (256 8×8 tiles per page, up to the preview cap), and \`nes-chr-tiles-index.txt\` describes them. Pixel values are palette-neutral 2bpp grayscale levels. The original \`chr-rom.bin\` is retained. Final colors, sprite/background palettes, nametables, attribute tables and live CHR-RAM contents are not reconstructed by this static preview.
 
 ## PS2 VU Micro Mode extraction
 

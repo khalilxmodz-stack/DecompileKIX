@@ -261,6 +261,8 @@ internal object ConsoleRomAnalyzer {
         val formatName = if (nes2) "NES 2.0" else "iNES 1.0"
         val trainerName = trainer?.name ?: "none"
         val chrName = chr?.name ?: "CHR RAM/no CHR-ROM"
+        val ramSymbols = NesRamSymbolDatabase.load(input.parentFile)
+        val chrPreviewMessage = NesChrTileDecoder.decode(chr, out)
         val asm = File(out, "nes-prg-disassembly.asm")
         // Vector-based tracing determines the instruction boundaries before Assembly is written.
 
@@ -279,7 +281,8 @@ internal object ConsoleRomAnalyzer {
         if (cachedFlow != null && isNesAnalysisComplete(out)) {
             onProgress?.invoke("Existing NES analysis restored; no re-decompilation needed", 1, 1)
             return "Existing NES analysis restored: " + cachedFlow.functions.size +
-                " functions and " + cachedFlow.functions.sumOf { it.instructions.size } + " reachable instructions."
+                " functions and " + NesControlFlowAnalyzer.uniqueInstructionCount(cachedFlow) +
+                " unique reachable instructions. CHR tile preview is available under nes-chr-tiles/."
         }
         var lastProgressMarker = 0
         val controlFlow = cachedFlow ?: NesControlFlowAnalyzer.analyze(
@@ -293,13 +296,14 @@ internal object ConsoleRomAnalyzer {
         }.also { result -> saveNesCheckpoint(checkpointFile, input, mapper, count, result) }
         if (cachedFlow != null) onProgress?.invoke("Resuming from saved control-flow checkpoint", 1, 1)
         cleanupLegacyNesOutputs(out)
-        onProgress?.invoke("Writing vector-led Assembly", 0, controlFlow.functions.sumOf { it.instructions.size })
+        val uniqueInstructionCount = NesControlFlowAnalyzer.uniqueInstructionCount(controlFlow)
+        onProgress?.invoke("Writing vector-led Assembly", 0, uniqueInstructionCount)
         writeReachableAssemblyListing(asm, controlFlow)
         writeAssemblyIndex(out, controlFlow)
         onProgress?.invoke("Saving analysis reports", 1, 4)
-        NesControlFlowAnalyzer.writeReports(controlFlow, out, rom)
+        NesControlFlowAnalyzer.writeReports(controlFlow, out, rom, ramSymbols)
         onProgress?.invoke("Generating pseudo-C and function files", 2, 4)
-        val controlFlowCMessage = NesPseudoCDecompiler.generateControlFlow(controlFlow, out)
+        val controlFlowCMessage = NesPseudoCDecompiler.generateControlFlow(controlFlow, out, ramSymbols)
         val mirror = when { (f6 and 8) != 0 -> "Four-screen"; (f6 and 1) != 0 -> "Vertical"; else -> "Horizontal" }
         val trailing = raf.length() - prgOffset - prgSize - chrSize
         File(out, "nes-analysis.txt").writeText(buildString {
@@ -323,14 +327,20 @@ internal object ConsoleRomAnalyzer {
             appendLine("Call graph: nes-call-graph.txt")
             appendLine("Per-function C / ASM: nes-functions/")
             appendLine("Index: nes-assembly-index.txt")
-            appendLine("C output note: reachable 6502 instruction lift; not original source.")
+            appendLine("Unique reachable instructions: $uniqueInstructionCount")
+            appendLine("C output note: structured pseudo-C is a control-flow reconstruction; it is not guaranteed original source.")
+            appendLine("Analysis caveat: indirect dispatch recovery and RAM role labels are heuristic candidates requiring ROM/runtime verification.")
+            appendLine("Structured pseudo-C: nes-structured-pseudocode.c")
+            appendLine("RAM symbol map: nes-symbol-map.txt; RAM access roles: nes-ram-inference.txt")
+            appendLine("CHR tile atlases: nes-chr-tiles-index.txt")
             if (prgSize > count) appendLine("WARNING: disassembly limited to $count bytes.")
             controlFlow.warnings.forEach { appendLine("WARNING: " + it) }
             appendLine("Checkpoint: nes-analysis-checkpoint.bin is reused for the exact unchanged input file.")
         })
-        writeProgressMarker(out, "Complete", controlFlow.functions.sumOf { it.instructions.size }, controlFlow.functions.sumOf { it.instructions.size })
+        writeProgressMarker(out, "Complete", uniqueInstructionCount, uniqueInstructionCount)
         onProgress?.invoke("NES analysis complete", 4, 4)
-        return "NES ROM analyzed: mapper " + mapper + ", PRG " + prgSize + " bytes, CHR " + chrSize + " bytes. " + controlFlowCMessage
+        return "NES ROM analyzed: mapper " + mapper + ", PRG " + prgSize + " bytes, CHR " + chrSize +
+            " bytes. " + chrPreviewMessage + " " + controlFlowCMessage
     }
 
     private fun isNesAnalysisComplete(output: File): Boolean {
@@ -344,7 +354,10 @@ internal object ConsoleRomAnalyzer {
             "nes-function-report.txt",
             "nes-control-flow.json",
             "nes-pseudocode.c",
-            "nes-pseudocode.h"
+            "nes-pseudocode.h",
+            "nes-structured-pseudocode.c",
+            "nes-chr-tiles-index.txt",
+            "nes-ram-inference.txt"
         ).all { File(output, it).isFile && File(output, it).length() > 0L } &&
             File(output, "nes-functions").isDirectory
     }
@@ -382,7 +395,7 @@ internal object ConsoleRomAnalyzer {
         return runCatching {
             ObjectInputStream(GZIPInputStream(FileInputStream(checkpoint).buffered())).use { stream ->
                 val saved = stream.readObject() as? NesAnalysisCheckpoint ?: return@use null
-                if (saved.schema != 2 ||
+                if (saved.schema != 3 ||
                     saved.path != input.canonicalPath ||
                     saved.length != input.length() ||
                     saved.modified != input.lastModified() ||
@@ -403,7 +416,7 @@ internal object ConsoleRomAnalyzer {
         val temporary = File(checkpoint.parentFile, checkpoint.name + ".tmp")
         ObjectOutputStream(GZIPOutputStream(BufferedOutputStream(FileOutputStream(temporary)))).use { stream ->
             stream.writeObject(NesAnalysisCheckpoint(
-                2, input.canonicalPath, input.length(), input.lastModified(), mapper, prgBytes, result
+                3, input.canonicalPath, input.length(), input.lastModified(), mapper, prgBytes, result
             ))
         }
         if (checkpoint.exists() && !checkpoint.delete()) {
@@ -431,7 +444,8 @@ internal object ConsoleRomAnalyzer {
         File(output, "nes-assembly-index.txt").writeText(buildString {
             appendLine("DecompileKIX · VECTOR-LED NES ASSEMBLY INDEX")
             appendLine("Reachable functions: " + result.functions.size)
-            appendLine("Reachable instructions: " + result.functions.sumOf { it.instructions.size })
+            appendLine("Unique reachable instructions: " + NesControlFlowAnalyzer.uniqueInstructionCount(result))
+            appendLine("Function-local instruction references: " + result.functions.sumOf { it.instructions.size })
             appendLine("Only vector-reachable instructions and resolved control-flow targets are decoded.")
             appendLine("Unreached bytes remain in the complete prg-rom.bin; they are not linearly swept.")
             appendLine("Primary listing: nes-prg-disassembly.asm")

@@ -1,0 +1,14 @@
+{
+  "symbols": [
+    {
+      "address": "0x0770",
+      "name": "GAME_MODE",
+      "description": "Main game state"
+    },
+    {
+      "address": "0x0774",
+      "name": "FRAME_STATE",
+      "description": "Frame-related state"
+    }
+  ]
+}

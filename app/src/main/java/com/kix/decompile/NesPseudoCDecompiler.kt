@@ -109,7 +109,7 @@ internal object NesPseudoCDecompiler {
                         c.append("    /* 0x${hex(row.address, 4)}  ${row.byteText}  ${row.mnemonic}")
                             .append(if (row.operand.isBlank()) "" else " ${row.operand}")
                             .appendLine(" */")
-                        c.append("    ").appendLine(translate(row))
+                        c.append("    ").appendLine(translate(row, ramSymbols))
                         translated++
                     }
                 }
@@ -142,7 +142,8 @@ internal object NesPseudoCDecompiler {
     /** Emits one shared C header and function-oriented C/ASM without next-line gotos. */
     fun generateControlFlow(
         result: NesControlFlowAnalyzer.Result,
-        outputDirectory: File
+        outputDirectory: File,
+        ramSymbols: Map<Int, NesRamSymbolDatabase.Symbol> = emptyMap()
     ): String {
         val functionRoot = File(outputDirectory, "nes-functions")
         if (!functionRoot.exists() && !functionRoot.mkdirs()) error("Could not create NES function output directory.")
@@ -161,7 +162,7 @@ internal object NesPseudoCDecompiler {
                 writer.appendLine("/* No reachable function was mapped from the cartridge vectors. */")
             } else {
                 result.functions.forEach { function ->
-                    writer.append(renderFunction(function, result, symbols))
+                    writer.append(renderFunction(function, result, symbols, ramSymbols))
                 }
             }
         }
@@ -174,7 +175,7 @@ internal object NesPseudoCDecompiler {
                 val stem = safeFileName(friendly + "_" + function.id.lowercase(Locale.ROOT))
                 File(functionRoot, stem + ".c").bufferedWriter(Charsets.UTF_8).use { functionWriter ->
                     functionWriter.append("#include \"../nes-pseudocode.h\"\n\n")
-                    functionWriter.append(renderFunction(function, result, symbols))
+                    functionWriter.append(renderFunction(function, result, symbols, ramSymbols))
                 }
                 val asm = renderFunctionAssembly(function, friendly)
                 File(functionRoot, stem + ".asm").writeText(asm, Charsets.UTF_8)
@@ -191,7 +192,7 @@ internal object NesPseudoCDecompiler {
                     writer.appendLine("#include \"nes-pseudocode.h\"")
                     writer.newLine()
                     bankFunctions.forEach { function ->
-                        writer.append(renderFunction(function, result, symbols))
+                        writer.append(renderFunction(function, result, symbols, ramSymbols))
                     }
                 }
 
@@ -212,24 +213,32 @@ internal object NesPseudoCDecompiler {
                 }
         }
 
+        val structuredStats = writeStructuredPseudoC(result, outputDirectory, symbols, ramSymbols)
+
         File(outputDirectory, "nes-pseudocode-index.txt").writeText(buildString {
             appendLine("DecompileKIX · NES STRUCTURED OUTPUT INDEX")
             appendLine("Detected functions: " + result.functions.size)
             appendLine("Call edges: " + result.callEdges.size)
-            appendLine("Reachable instructions: " + result.functions.sumOf { it.instructions.size })
+            appendLine("Unique reachable instructions: " + NesControlFlowAnalyzer.uniqueInstructionCount(result))
+            appendLine("Function-local instruction references: " + result.functions.sumOf { it.instructions.size })
+            appendLine("Structured natural loops: " + structuredStats.first)
+            appendLine("Remaining goto statements in structured output: " + structuredStats.second)
             appendLine("Shared C helpers/declarations: nes-pseudocode.h")
-            appendLine("Master C: nes-pseudocode.c")
+            appendLine("Instruction-level C lift: nes-pseudocode.c")
+            appendLine("Loop/dispatch-structured pseudo-C: nes-structured-pseudocode.c")
             appendLine("Per-bank C: nes-pseudocode-bank-XX.c")
             appendLine("Per-function C/ASM: nes-functions/")
             appendLine("Hardware register aliases: nes-hardware-symbols.h")
             appendLine("Primary Assembly is vector-led; unreached bytes are kept in prg-rom.bin.")
             appendLine("Non-sequential goto statements are kept only where the CFG requires them.")
             appendLine("C uses actual 6502 arithmetic/flag expressions for supported instructions and external bus read/write functions.")
-            appendLine("The output remains a machine-code lift, not original game source or a complete NES emulator.")
+            appendLine("Natural back-edge loops are reconstructed as do/while where the CFG is reducible.")
+            appendLine("Recovered jump-table cases are heuristic and retain candidate labels.")
+            appendLine("The output remains a machine-code reconstruction, not guaranteed original game source or a complete NES emulator.")
         }, Charsets.UTF_8)
 
-        return "Generated " + result.functions.size + " named function(s), " + result.callEdges.size +
-            " call edge(s), shared C helpers, and per-bank/per-function Assembly."
+        return "Generated " + result.functions.size + " function(s), " + result.callEdges.size +
+            " call edge(s), " + structuredStats.first + " structured loop(s), named RAM aliases and per-function Assembly."
     }
 
     private fun functionSymbol(id: String): String =
@@ -401,10 +410,317 @@ internal object NesPseudoCDecompiler {
         if (function.endReasons.isNotEmpty()) appendLine("; End paths: " + function.endReasons.joinToString("; "))
     }
 
+
+    private data class NaturalLoop(
+        val startIndex: Int,
+        val endIndex: Int,
+        val branch: NesControlFlowAnalyzer.Instruction
+    )
+
+    private fun detectNaturalLoops(
+        function: NesControlFlowAnalyzer.FunctionAnalysis,
+        result: NesControlFlowAnalyzer.Result
+    ): List<NaturalLoop> {
+        val instructions = function.instructions.sortedWith(
+            compareBy<NesControlFlowAnalyzer.Instruction>({ it.bank }, { it.offset })
+        )
+        val indexByLocation = instructions.mapIndexed { index, instruction ->
+            (instruction.bank.toString() + ":" + instruction.address) to index
+        }.toMap()
+        val candidates = mutableListOf<NaturalLoop>()
+
+        result.flowEdges.filter {
+            it.functionId == function.id && it.kind == "BRANCH_TAKEN" &&
+                it.toBank != null && it.toAddress != null
+        }.forEach { edge ->
+            val start = indexByLocation[edge.toBank.toString() + ":" + edge.toAddress] ?: return@forEach
+            val end = indexByLocation[edge.fromBank.toString() + ":" + edge.fromAddress] ?: return@forEach
+            if (start >= end || end !in instructions.indices) return@forEach
+            val branch = instructions[end]
+            if (branch.mnemonic !in setOf("BPL", "BMI", "BVC", "BVS", "BCC", "BCS", "BNE", "BEQ")) return@forEach
+            if (instructions[start].bank != branch.bank) return@forEach
+            if (result.flowEdges.none {
+                    it.functionId == function.id && it.fromBank == branch.bank &&
+                        it.fromAddress == branch.address && it.kind == "BRANCH_NOT_TAKEN"
+                }) return@forEach
+
+            var contiguous = true
+            for (index in start until end) {
+                val previous = instructions[index]
+                val next = instructions[index + 1]
+                if (previous.bank != next.bank ||
+                    previous.offset + previous.bytes.size != next.offset ||
+                    previous.fallthrough != next.address ||
+                    previous.mnemonic in setOf(
+                        "BPL", "BMI", "BVC", "BVS", "BCC", "BCS", "BNE", "BEQ",
+                        "JMP", "RTS", "RTI", "BRK", "KIL"
+                    )) {
+                    contiguous = false
+                    break
+                }
+            }
+            if (!contiguous) return@forEach
+
+            val entersInterior = result.flowEdges.any { incoming ->
+                if (incoming.functionId != function.id || incoming.toBank == null || incoming.toAddress == null) {
+                    false
+                } else {
+                    val toIndex = indexByLocation[incoming.toBank.toString() + ":" + incoming.toAddress] ?: return@any false
+                    if (toIndex !in (start + 1)..end) return@any false
+                    val fromIndex = indexByLocation[incoming.fromBank.toString() + ":" + incoming.fromAddress]
+                    fromIndex == null || fromIndex !in start..end
+                }
+            }
+            if (!entersInterior) candidates.add(NaturalLoop(start, end, branch))
+        }
+
+        val selected = mutableListOf<NaturalLoop>()
+        candidates.sortedWith(compareBy<NaturalLoop>({ it.startIndex }, { it.endIndex })).forEach { candidate ->
+            if (selected.none { existing ->
+                    candidate.startIndex <= existing.endIndex && existing.startIndex <= candidate.endIndex
+                }) selected.add(candidate)
+        }
+        return selected
+    }
+
+    private fun renderStructuredFunction(
+        function: NesControlFlowAnalyzer.FunctionAnalysis,
+        result: NesControlFlowAnalyzer.Result,
+        symbols: Map<String, String>,
+        ramSymbols: Map<Int, NesRamSymbolDatabase.Symbol>
+    ): Pair<String, Int> {
+        val loops = detectNaturalLoops(function, result)
+        if (loops.isEmpty()) return renderFunction(function, result, symbols, ramSymbols) to 0
+
+        val instructions = function.instructions.sortedWith(
+            compareBy<NesControlFlowAnalyzer.Instruction>({ it.bank }, { it.offset })
+        )
+        val instructionMap = instructions.associateBy { it.bank.toString() + ":" + it.address }
+        val symbol = symbols[function.id] ?: functionSymbol(function.id)
+
+        fun local(address: Int?, bank: Int): NesControlFlowAnalyzer.Instruction? {
+            if (address == null) return null
+            return instructionMap[bank.toString() + ":" + (address and 0xFFFF)]
+        }
+
+        fun sequential(from: NesControlFlowAnalyzer.Instruction, to: NesControlFlowAnalyzer.Instruction?): Boolean =
+            to != null && from.bank == to.bank &&
+                from.offset + from.bytes.size == to.offset && from.fallthrough == to.address
+
+        fun flowTargets(kind: String, instruction: NesControlFlowAnalyzer.Instruction) =
+            result.flowEdges.filter {
+                it.functionId == function.id && it.fromBank == instruction.bank &&
+                    it.fromAddress == instruction.address && it.kind == kind &&
+                    it.toBank != null && it.toAddress != null
+            }.mapNotNull { edge -> local(edge.toAddress, edge.toBank!!) }.distinctBy { it.key }
+
+        fun jumpCases(instruction: NesControlFlowAnalyzer.Instruction) =
+            result.flowEdges.filter {
+                it.functionId == function.id && it.fromBank == instruction.bank &&
+                    it.fromAddress == instruction.address && it.kind.startsWith("JUMP_TABLE_") &&
+                    it.toBank != null && it.toAddress != null
+            }.mapNotNull { edge ->
+                val match = Regex("JUMP_TABLE_([XY]|UNKNOWN)_CASE_(\\d+)").matchEntire(edge.kind)
+                    ?: return@mapNotNull null
+                val target = local(edge.toAddress, edge.toBank!!) ?: return@mapNotNull null
+                Triple(match.groupValues[1], match.groupValues[2].toInt(), target)
+            }.distinctBy { it.second to it.third.key }
+
+        fun translateInstruction(instruction: NesControlFlowAnalyzer.Instruction): String {
+            val row = Row(
+                bank = instruction.bank,
+                offset = instruction.offset,
+                base = (instruction.address - instruction.offset) and 0xFFFF,
+                bytes = instruction.bytes,
+                mnemonic = instruction.mnemonic,
+                operand = instruction.operand,
+                mode = instruction.mode
+            )
+            return translate(row, ramSymbols)
+        }
+
+        fun callStatement(instruction: NesControlFlowAnalyzer.Instruction): String {
+            val callees = result.callEdges.filter {
+                it.callerId == function.id && it.fromBank == instruction.bank &&
+                    it.fromAddress == instruction.address && it.targetAddress == instruction.target
+            }.distinctBy { it.calleeId }
+            return if (callees.size == 1 && symbols.containsKey(callees[0].calleeId)) {
+                "    " + symbols.getValue(callees[0].calleeId) + "(cpu);"
+            } else {
+                "    /* unresolved JSR target 0x" + hex(instruction.target ?: 0, 4) + " */"
+            }
+        }
+
+        fun comment(instruction: NesControlFlowAnalyzer.Instruction): String =
+            "    /* 0x" + hex(instruction.address, 4) + "  " +
+                instruction.bytes.joinToString(" ") { hex(it, 2) } + "  " +
+                instruction.mnemonic +
+                (if (instruction.operand.isBlank()) "" else " " + instruction.operand) + " */"
+
+        val output = StringBuilder()
+        output.appendLine("/* " + functionName(function, result) + " · " + function.id +
+            " · loop-structured control-flow reconstruction */")
+        output.appendLine("void " + symbol + "(nes_cpu_t *cpu) {")
+        var index = 0
+        var returned = false
+
+        while (index < instructions.size) {
+            val loop = loops.firstOrNull { it.startIndex == index }
+            if (loop != null) {
+                val header = instructions[loop.startIndex]
+                if (function.blocks.any { it.bank == header.bank && it.address == header.address }) {
+                    output.appendLine(labelSymbol(header) + ":")
+                }
+                output.appendLine("    /* Natural loop reconstructed from a backward conditional edge. */")
+                output.appendLine("    do {")
+                for (bodyIndex in loop.startIndex until loop.endIndex) {
+                    val bodyInstruction = instructions[bodyIndex]
+                    output.appendLine(comment(bodyInstruction).replaceFirst("    ", "        "))
+                    if (bodyInstruction.mnemonic == "JSR") {
+                        output.appendLine(callStatement(bodyInstruction).replaceFirst("    ", "        "))
+                    } else {
+                        output.appendLine("        " + translateInstruction(bodyInstruction))
+                    }
+                }
+                output.appendLine("        /* Back edge at 0x" + hex(loop.branch.address, 4) + " */")
+                output.appendLine("    } while (nes_branch_taken(cpu, \"" + loop.branch.mnemonic + "\"));")
+                index = loop.endIndex + 1
+                returned = false
+                continue
+            }
+
+            val instruction = instructions[index]
+            val next = local(instruction.fallthrough, instruction.bank)
+            if (function.blocks.any { it.bank == instruction.bank && it.address == instruction.address }) {
+                output.appendLine(labelSymbol(instruction) + ":")
+            }
+            output.appendLine(comment(instruction))
+
+            when {
+                instruction.mnemonic in setOf("BPL", "BMI", "BVC", "BVS", "BCC", "BCS", "BNE", "BEQ") -> {
+                    val taken = flowTargets("BRANCH_TAKEN", instruction).singleOrNull()
+                    val notTaken = flowTargets("BRANCH_NOT_TAKEN", instruction).singleOrNull()
+                    if (taken != null && notTaken != null) {
+                        output.appendLine("    if (nes_branch_taken(cpu, \"" + instruction.mnemonic + "\")) goto " +
+                            labelSymbol(taken) + ";")
+                        if (!sequential(instruction, notTaken)) output.appendLine("    goto " + labelSymbol(notTaken) + ";")
+                        returned = false
+                    } else {
+                        output.appendLine("    cpu->pc = nes_branch_taken(cpu, \"" + instruction.mnemonic +
+                            "\") ? (uint16_t)0x" + hex(instruction.target ?: 0, 4) +
+                            " : (uint16_t)0x" + hex(instruction.fallthrough ?: 0, 4) + ";")
+                        output.appendLine("    return;")
+                        returned = true
+                    }
+                }
+                instruction.mnemonic == "JSR" -> {
+                    output.appendLine(callStatement(instruction))
+                    if (!sequential(instruction, next)) {
+                        if (next != null) output.appendLine("    goto " + labelSymbol(next) + ";")
+                        else {
+                            output.appendLine("    return;")
+                            returned = true
+                        }
+                    } else returned = false
+                }
+                instruction.mnemonic == "JMP" || instruction.mnemonic == "RTS" -> {
+                    val cases = jumpCases(instruction)
+                    val targets = cases.map { it.third }.distinctBy { it.key }
+                    val register = cases.map { it.first }.distinct().singleOrNull()
+                    if (cases.size > 1 && (register == "X" || register == "Y")) {
+                        output.appendLine("    /* Heuristic recovered jump-table cases; verify index values. */")
+                        output.appendLine("    switch (cpu->" + register.lowercase(Locale.ROOT) + ") {")
+                        cases.sortedBy { it.second }.forEach { (_, caseIndex, destination) ->
+                            output.appendLine("        case 0x" + hex(caseIndex, 2) + "u: goto " + labelSymbol(destination) + ";")
+                        }
+                        output.appendLine("        default: return;")
+                        output.appendLine("    }")
+                        returned = false
+                    } else if (targets.size == 1) {
+                        output.appendLine("    goto " + labelSymbol(targets.single()) + ";")
+                        returned = false
+                    } else if (instruction.mnemonic == "JMP") {
+                        val direct = flowTargets("JUMP", instruction).singleOrNull()
+                        if (direct != null) {
+                            output.appendLine("    goto " + labelSymbol(direct) + ";")
+                            returned = false
+                        } else {
+                            output.appendLine("    return;")
+                            returned = true
+                        }
+                    } else {
+                        output.appendLine("    return;")
+                        returned = true
+                    }
+                }
+                instruction.mnemonic in setOf("RTI", "BRK", "KIL") -> {
+                    output.appendLine("    return;")
+                    returned = true
+                }
+                else -> {
+                    output.appendLine("    " + translateInstruction(instruction))
+                    if (!sequential(instruction, next)) {
+                        if (next != null) {
+                            output.appendLine("    goto " + labelSymbol(next) + ";")
+                            returned = false
+                        } else {
+                            output.appendLine("    return;")
+                            returned = true
+                        }
+                    } else returned = false
+                }
+            }
+            index++
+        }
+
+        if (!returned) output.appendLine("    return;")
+        output.appendLine("}")
+        output.appendLine()
+        return output.toString() to loops.size
+    }
+
+    private fun writeStructuredPseudoC(
+        result: NesControlFlowAnalyzer.Result,
+        outputDirectory: File,
+        symbols: Map<String, String>,
+        ramSymbols: Map<Int, NesRamSymbolDatabase.Symbol>
+    ): Pair<Int, Int> {
+        var loops = 0
+        val file = File(outputDirectory, "nes-structured-pseudocode.c")
+        file.bufferedWriter(Charsets.UTF_8).use { writer ->
+            writer.appendLine("/* DecompileKIX · structured 6502 control-flow reconstruction")
+            writer.appendLine(" * Natural loops become do/while when the CFG proves a single-entry backward branch.")
+            writer.appendLine(" * Other irreducible branches may still require goto; jump-table cases are heuristic.")
+            writer.appendLine(" * This is not original source recovery.")
+            writer.appendLine(" */")
+            writer.appendLine("#include \"nes-pseudocode.h\"")
+            writer.newLine()
+            result.functions.forEach { function ->
+                val rendered = renderStructuredFunction(function, result, symbols, ramSymbols)
+                writer.append(rendered.first)
+                loops += rendered.second
+            }
+        }
+        val generated = file.readText(Charsets.UTF_8)
+        val gotoCount = Regex("\\bgoto\\s+").findAll(generated).count()
+        File(outputDirectory, "nes-structured-report.txt").writeText(buildString {
+            appendLine("DecompileKIX · NES STRUCTURED CONTROL-FLOW REPORT")
+            appendLine("Functions: " + result.functions.size)
+            appendLine("Unique reachable instructions: " + NesControlFlowAnalyzer.uniqueInstructionCount(result))
+            appendLine("Natural loops reconstructed as do/while: " + loops)
+            appendLine("Remaining explicit goto statements: " + gotoCount)
+            appendLine("Only contiguous, single-entry regions with one backward conditional edge are converted to loops.")
+            appendLine("Switch-like indirect dispatch is emitted only when jump-table candidates include an X/Y index hint.")
+            appendLine("Irreducible flow, uncertain tables, self-modifying code and unknown bank states remain explicit limitations.")
+        }, Charsets.UTF_8)
+        return loops to gotoCount
+    }
+
     private fun renderFunction(
         function: NesControlFlowAnalyzer.FunctionAnalysis,
         result: NesControlFlowAnalyzer.Result,
-        symbols: Map<String, String>
+        symbols: Map<String, String>,
+        ramSymbols: Map<Int, NesRamSymbolDatabase.Symbol>
     ): String = buildString {
         val instructions = function.instructions
         val symbol = symbols[function.id] ?: functionSymbol(function.id)
@@ -427,6 +743,43 @@ internal object NesPseudoCDecompiler {
             }.mapNotNull { edge ->
                 instructions.firstOrNull { it.bank == edge.toBank && it.address == edge.toAddress }
             }.distinctBy { it.key }
+
+        fun jumpTableEdges(instruction: NesControlFlowAnalyzer.Instruction) =
+            result.flowEdges.filter {
+                it.functionId == function.id && it.fromBank == instruction.bank &&
+                    it.fromAddress == instruction.address && it.kind.startsWith("JUMP_TABLE_") &&
+                    it.toBank != null && it.toAddress != null
+            }.mapNotNull { edge ->
+                val match = Regex("JUMP_TABLE_([XY]|UNKNOWN)_CASE_(\\d+)").matchEntire(edge.kind)
+                    ?: return@mapNotNull null
+                val target = instructions.firstOrNull {
+                    it.bank == edge.toBank && it.address == edge.toAddress
+                } ?: return@mapNotNull null
+                Triple(match.groupValues[1], match.groupValues[2].toInt(), target)
+            }.distinctBy { it.second to it.third.key }
+
+        fun emitJumpTable(instruction: NesControlFlowAnalyzer.Instruction): Boolean {
+            val cases = jumpTableEdges(instruction)
+            if (cases.isEmpty()) return false
+            val register = cases.map { it.first }.distinct().singleOrNull()
+            appendLine("    /* Candidate indirect dispatch; case ordering is heuristic. */")
+            if (register == "X" || register == "Y") {
+                appendLine("    switch (cpu->" + register.lowercase(Locale.ROOT) + ") {")
+                cases.sortedBy { it.second }.forEach { (_, caseIndex, destination) ->
+                    appendLine("        case 0x" + hex(caseIndex, 2) + "u: goto " + labelSymbol(destination) + ";")
+                }
+                appendLine("        default: return;")
+                appendLine("    }")
+            } else {
+                cases.sortedBy { it.second }.forEach { (_, caseIndex, destination) ->
+                    appendLine("    /* table case " + caseIndex + " may dispatch to " +
+                        labelSymbol(destination) + " */")
+                }
+                appendLine("    /* Runtime index register unresolved; targets remain candidates. */")
+                appendLine("    return;")
+            }
+            return true
+        }
 
         appendLine("/* " + functionName(function, result) + " · " + function.id +
             " · entry 0x" + hex(function.startAddress, 4) + " */")
@@ -506,26 +859,37 @@ internal object NesPseudoCDecompiler {
                     } else lastEndsWithReturn = false
                 }
                 instruction.mnemonic == "JMP" -> {
-                    val destinations = targets("JUMP", instruction) +
-                        targets("INDIRECT_JUMP", instruction) + targets("RTS_COMPUTED_JUMP", instruction)
-                    val destination = destinations.distinctBy { it.key }.singleOrNull()
-                    if (destination != null) {
-                        if (!sequential(instruction, destination)) appendLine("    goto " + labelSymbol(destination) + ";")
-                        lastEndsWithReturn = false
+                    val tableCases = jumpTableEdges(instruction)
+                    if (tableCases.isNotEmpty() && emitJumpTable(instruction)) {
+                        lastEndsWithReturn = tableCases.map { it.first }.distinct().singleOrNull() == "UNKNOWN"
                     } else {
-                        appendLine("    cpu->pc = (uint16_t)0x" + hex(instruction.target ?: 0, 4) + ";")
-                        appendLine("    return;")
-                        lastEndsWithReturn = true
+                        val destinations = targets("JUMP", instruction) +
+                            targets("INDIRECT_JUMP", instruction) + targets("RTS_COMPUTED_JUMP", instruction)
+                        val destination = destinations.distinctBy { it.key }.singleOrNull()
+                        if (destination != null) {
+                            if (!sequential(instruction, destination)) appendLine("    goto " + labelSymbol(destination) + ";")
+                            lastEndsWithReturn = false
+                        } else {
+                            appendLine("    cpu->pc = (uint16_t)0x" + hex(instruction.target ?: 0, 4) + ";")
+                            appendLine("    return;")
+                            lastEndsWithReturn = true
+                        }
                     }
                 }
                 instruction.mnemonic == "RTS" -> {
+                    val tableCases = jumpTableEdges(instruction)
                     val computed = targets("RTS_COMPUTED_JUMP", instruction).singleOrNull()
-                    if (computed != null) {
-                        if (!sequential(instruction, computed)) appendLine("    goto " + labelSymbol(computed) + ";")
-                        lastEndsWithReturn = false
-                    } else {
-                        appendLine("    return;")
-                        lastEndsWithReturn = true
+                    when {
+                        tableCases.isNotEmpty() && emitJumpTable(instruction) ->
+                            lastEndsWithReturn = tableCases.map { it.first }.distinct().singleOrNull() == "UNKNOWN"
+                        computed != null -> {
+                            if (!sequential(instruction, computed)) appendLine("    goto " + labelSymbol(computed) + ";")
+                            lastEndsWithReturn = false
+                        }
+                        else -> {
+                            appendLine("    return;")
+                            lastEndsWithReturn = true
+                        }
                     }
                 }
                 instruction.mnemonic == "RTI" || instruction.mnemonic == "BRK" || instruction.mnemonic == "KIL" -> {
@@ -542,7 +906,7 @@ internal object NesPseudoCDecompiler {
                         operand = instruction.operand,
                         mode = instruction.mode
                     )
-                    append("    ").appendLine(translate(row))
+                    append("    ").appendLine(translate(row, ramSymbols))
                     if (!sequential(instruction, next)) {
                         if (next != null) appendLine("    goto " + labelSymbol(next) + ";")
                         else {
@@ -575,17 +939,25 @@ internal object NesPseudoCDecompiler {
         else -> null
     }
 
-    private fun cAddress(address: Int, width: Int = 4): String {
+    private fun cAddress(
+        address: Int,
+        width: Int = 4,
+        ramSymbols: Map<Int, NesRamSymbolDatabase.Symbol> = emptyMap()
+    ): String {
         hardwareSymbol(address)?.let { return it }
+        ramSymbols[address and 0x07FF]?.let { return it.name }
         return if (address in 0x0000..0x07FF) "NES_RAM_" + hex(address, 4)
         else "0x" + hex(address, width) + "u"
     }
 
-    private fun translate(row: Row): String {
+    private fun translate(
+        row: Row,
+        ramSymbols: Map<Int, NesRamSymbolDatabase.Symbol> = emptyMap()
+    ): String {
         val m = row.mnemonic
         val op = row.operand
-        val value = valueExpression(row.mode, op)
-        val address = addressExpression(row.mode, op)
+        val value = valueExpression(row.mode, op, ramSymbols)
+        val address = addressExpression(row.mode, op, ramSymbols)
         val target = "0x${hex(operandValue(op).toLong(), 4)}u"
         return when (m) {
             "LDA" -> "cpu->a = $value; nes_set_nz(cpu, cpu->a);"
@@ -638,16 +1010,24 @@ internal object NesPseudoCDecompiler {
         }
     }
 
-    private fun valueExpression(mode: String, operand: String): String {
+    private fun valueExpression(
+        mode: String,
+        operand: String,
+        ramSymbols: Map<Int, NesRamSymbolDatabase.Symbol>
+    ): String {
         if (mode == "imm") return "0x${hex(operandValue(operand).toLong(), 2)}"
         if (mode == "acc") return "cpu->a"
-        return "nes_read8(cpu, ${addressExpression(mode, operand)})"
+        return "nes_read8(cpu, ${addressExpression(mode, operand, ramSymbols)})"
     }
 
-    private fun addressExpression(mode: String, operand: String): String {
+    private fun addressExpression(
+        mode: String,
+        operand: String,
+        ramSymbols: Map<Int, NesRamSymbolDatabase.Symbol>
+    ): String {
         val value = operandValue(operand)
         val width = if (mode.startsWith("zp") || mode == "indx" || mode == "indy") 2 else 4
-        val literal = cAddress(value, width)
+        val literal = cAddress(value, width, ramSymbols)
         return when (mode) {
             "zp", "abs" -> literal
             "zpx" -> "(uint8_t)(" + literal + " + cpu->x)"

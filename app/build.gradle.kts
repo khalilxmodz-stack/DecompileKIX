@@ -12,8 +12,8 @@ android {
         applicationId = "com.kix.decompile"
         minSdk = 30
         targetSdk = 35
-        versionCode = 13
-        versionName = "0.9.3"
+        versionCode = 14
+        versionName = "0.9.4"
         ndk {
             abiFilters += listOf("armeabi-v7a", "arm64-v8a")
         }

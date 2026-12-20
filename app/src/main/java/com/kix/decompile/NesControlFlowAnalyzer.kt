@@ -18,7 +18,7 @@ internal object NesControlFlowAnalyzer {
     private const val BANK_8K = 0x2000
     private const val MAX_FUNCTIONS = 1800
     private const val MAX_TOTAL_INSTRUCTIONS = 120000
-    private const val MAX_STATES_PER_FUNCTION = 4096
+    private const val MAX_STATES_PER_FUNCTION = 8192
     private const val MAX_ABSTRACT_RAM_CELLS = 128
 
     data class Location(val bank: Int, val offset: Int, val address: Int) : java.io.Serializable {
@@ -149,7 +149,10 @@ internal object NesControlFlowAnalyzer {
         val blocks: LinkedHashMap<String, BlockStart> = LinkedHashMap(),
         val endReasons: LinkedHashSet<String> = LinkedHashSet(),
         val roots: LinkedHashSet<String> = LinkedHashSet(),
-        val visited: HashSet<ExecutionState> = HashSet()
+        val visited: HashSet<ExecutionState> = HashSet(),
+        // States reaching the same PC/mapper/call-stack context are joined.
+        // Disagreeing constants are widened to unknown instead of multiplying paths.
+        val incomingStates: LinkedHashMap<String, ExecutionState> = LinkedHashMap()
     )
 
     private data class CallSite(
@@ -182,9 +185,32 @@ internal object NesControlFlowAnalyzer {
         val works = LinkedHashMap<String, Work>()
         val tasks = ArrayDeque<FunctionTask>()
         val queuedTasks = HashSet<FunctionTask>()
+
+        fun abstractStateKey(state: ExecutionState): String =
+            state.location.key + "|" + state.mapper.toString() + "|" +
+                state.cpu.pushedBytes.joinToString(",")
+
+        fun joinCpuFacts(left: CpuFacts, right: CpuFacts): CpuFacts {
+            val sharedRam = left.ram.filter { (address, value) -> right.ram[address] == value }
+            return CpuFacts(
+                a = if (left.a == right.a) left.a else null,
+                x = if (left.x == right.x) left.x else null,
+                y = if (left.y == right.y) left.y else null,
+                ram = sharedRam,
+                pushedBytes = left.pushedBytes
+            )
+        }
+
         fun enqueueTask(task: FunctionTask) {
-            if (works[task.functionId]?.visited?.contains(task.state) == true) return
-            if (queuedTasks.add(task)) tasks.addLast(task)
+            val work = works[task.functionId] ?: return
+            val key = abstractStateKey(task.state)
+            val previous = work.incomingStates[key]
+            val joined = if (previous == null) task.state else
+                previous.copy(cpu = joinCpuFacts(previous.cpu, task.state.cpu))
+            if (previous != null && joined == previous) return
+            work.incomingStates[key] = joined
+            val mergedTask = FunctionTask(task.functionId, joined)
+            if (queuedTasks.add(mergedTask)) tasks.addLast(mergedTask)
         }
         val callEdges = LinkedHashSet<CallEdge>()
         val flowEdges = LinkedHashSet<FlowEdge>()
@@ -193,6 +219,7 @@ internal object NesControlFlowAnalyzer {
         val bankSwitches = LinkedHashSet<BankSwitchEvent>()
         val callSites = LinkedHashMap<String, MutableList<CallSite>>()
         val returnEffects = LinkedHashMap<String, MutableSet<ReturnEffect>>()
+        val decodedInstructionKeys = HashSet<String>()
         var totalInstructions = 0
         var globalLimitReached = false
 
@@ -555,6 +582,160 @@ internal object NesControlFlowAnalyzer {
             return true
         }
 
+
+        /**
+         * Heuristically recovers indirect dispatch targets from indexed PRG reads.
+         * Both interleaved 16-bit tables and separate low/high arrays are checked.
+         * Only tables with at least three distinct executable-looking destinations
+         * are followed; each recovered case remains explicitly marked as a candidate.
+         */
+        fun recoverJumpTableTargets(
+            functionId: String,
+            from: Location,
+            mapperState: MapperState,
+            facts: CpuFacts
+        ): Int {
+            val work = works[functionId] ?: return 0
+            val refs = dataReferences.mapNotNull { reference ->
+                val source = work.instructions.values.firstOrNull {
+                    it.bank == reference.sourceBank && it.address == reference.sourceAddress
+                } ?: return@mapNotNull null
+                if (!reference.kind.contains("INDEXED")) return@mapNotNull null
+                if (source.bank == from.bank && from.offset - source.offset !in 0..0x300) {
+                    return@mapNotNull null
+                }
+                reference to source
+            }.distinctBy { it.first.targetBank.toString() + ":" + it.first.targetOffset }
+
+            if (refs.isEmpty()) return 0
+
+            fun indexRegister(sources: List<Pair<DataReference, Instruction>>): String {
+                val registers = sources.mapNotNull { (_, instruction) ->
+                    when (instruction.mode) {
+                        "abx", "indx" -> "X"
+                        "aby", "indy" -> "Y"
+                        else -> null
+                    }
+                }.distinct()
+                return registers.singleOrNull() ?: "UNKNOWN"
+            }
+
+            fun resolveTarget(rawAddress: Int): Location? {
+                for (address in listOf(rawAddress and 0xFFFF, (rawAddress + 1) and 0xFFFF).distinct()) {
+                    val candidate = mapAddress(address, mapperState) ?: continue
+                    val opcode = prgBytes.getOrNull(candidate.fileOffset)?.toInt()?.and(0xFF) ?: continue
+                    val name = ConsoleRomAnalyzer.opcodeName(opcode)
+                    if (name == "KIL" || name == "BRK" || name == "???") continue
+                    val length = ConsoleRomAnalyzer.instructionLength(ConsoleRomAnalyzer.opcodeMode(opcode))
+                    val bankBytes = minOf(BANK_16K, prgBytes.size - candidate.bank * BANK_16K)
+                    if (candidate.offset + length > bankBytes) continue
+                    return candidate
+                }
+                return null
+            }
+
+            data class TableGuess(
+                val label: String,
+                val register: String,
+                val entries: List<Pair<Int, Location>>
+            )
+
+            val guesses = mutableListOf<TableGuess>()
+
+            fun addGuess(
+                label: String,
+                sources: List<Pair<DataReference, Instruction>>,
+                entries: List<Pair<Int, Location>>
+            ) {
+                val unique = entries.distinctBy { it.second.key }
+                if (unique.size >= 3) guesses.add(TableGuess(label, indexRegister(sources), unique))
+            }
+
+            // Standard little-endian word tables.
+            refs.forEach { (reference, _) ->
+                val bankStart = reference.targetBank * BANK_16K
+                val bankLength = minOf(BANK_16K, prgBytes.size - bankStart)
+                val entries = mutableListOf<Pair<Int, Location>>()
+                var invalidRun = 0
+                for (index in 0 until 64) {
+                    val offset = reference.targetOffset + index * 2
+                    if (offset < 0 || offset + 1 >= bankLength) break
+                    val raw = (prgBytes[bankStart + offset].toInt() and 0xFF) or
+                        ((prgBytes[bankStart + offset + 1].toInt() and 0xFF) shl 8)
+                    val destination = resolveTarget(raw)
+                    if (destination == null) {
+                        invalidRun++
+                        if (invalidRun >= 4 && entries.size >= 3) break
+                    } else {
+                        entries.add(index to destination)
+                        invalidRun = 0
+                    }
+                }
+                addGuess(
+                    "word table bank\${reference.targetBank}+0x\${hex(reference.targetOffset, 4)}",
+                    refs.filter { it.first.targetBank == reference.targetBank &&
+                        it.first.targetOffset == reference.targetOffset },
+                    entries
+                )
+            }
+
+            // Separate low/high byte arrays used by some 6502 dispatchers.
+            val pairLimit = minOf(refs.size, 24)
+            for (leftIndex in 0 until pairLimit) {
+                for (rightIndex in leftIndex + 1 until pairLimit) {
+                    val left = refs[leftIndex]
+                    val right = refs[rightIndex]
+                    if (left.first.targetBank != right.first.targetBank ||
+                        left.first.targetOffset == right.first.targetOffset) continue
+                    val bankStart = left.first.targetBank * BANK_16K
+                    val bankLength = minOf(BANK_16K, prgBytes.size - bankStart)
+                    val entries = mutableListOf<Pair<Int, Location>>()
+                    var invalidRun = 0
+                    for (index in 0 until 64) {
+                        val lowOffset = left.first.targetOffset + index
+                        val highOffset = right.first.targetOffset + index
+                        if (lowOffset !in 0 until bankLength || highOffset !in 0 until bankLength) break
+                        val raw = (prgBytes[bankStart + lowOffset].toInt() and 0xFF) or
+                            ((prgBytes[bankStart + highOffset].toInt() and 0xFF) shl 8)
+                        val destination = resolveTarget(raw)
+                        if (destination == null) {
+                            invalidRun++
+                            if (invalidRun >= 4 && entries.size >= 3) break
+                        } else {
+                            entries.add(index to destination)
+                            invalidRun = 0
+                        }
+                    }
+                    addGuess(
+                        "paired byte tables bank\${left.first.targetBank}+0x\${hex(left.first.targetOffset, 4)} / " +
+                            "0x\${hex(right.first.targetOffset, 4)}",
+                        listOf(left, right),
+                        entries
+                    )
+                }
+            }
+
+            val best = guesses.maxByOrNull { it.entries.size } ?: return 0
+            var recovered = 0
+            best.entries.forEach { (caseIndex, destination) ->
+                val kind = "JUMP_TABLE_" + best.register + "_CASE_" + caseIndex
+                if (scheduleAddress(functionId, from, destination.address, mapperState, facts, kind, true)) {
+                    recovered++
+                }
+            }
+            if (recovered > 0) {
+                work.endReasons.add(
+                    "Recovered \$recovered heuristic indirect-dispatch target(s) from \${best.label}; " +
+                        "the case index/register must still be verified against runtime state."
+                )
+                warnings.add(
+                    "Heuristic jump-table recovery expanded \$recovered target(s) at 0x\${hex(from.address, 4)}. " +
+                        "Targets are candidate code paths, not proof of every switch case."
+                )
+            }
+            return recovered
+        }
+
         // NES vectors are read from the final six PRG bytes, but analyzed only if
         // their backing bytes are part of the scanned prefix.
         if (vectorBytes.size >= 6 && !truncated) {
@@ -588,17 +769,21 @@ internal object NesControlFlowAnalyzer {
                 onProgress?.invoke("Tracing NES vectors and control flow", totalInstructions, MAX_TOTAL_INSTRUCTIONS)
             }
             val work = works[task.functionId] ?: continue
-            if (!work.visited.add(task.state)) continue
+            val state = task.state
+            // Ignore an older queued variant when a later incoming path widened it.
+            if (work.incomingStates[abstractStateKey(state)] != state) continue
+            if (!work.visited.add(state)) continue
             if (work.visited.size > MAX_STATES_PER_FUNCTION) {
-                work.endReasons.add("Per-function abstract-state limit reached; remaining state variants were omitted.")
+                work.endReasons.add(
+                    "Per-function abstract-state limit reached after state joining; " +
+                        "remaining variants were omitted at ${work.visited.size} states."
+                )
                 continue
             }
             if (totalInstructions >= MAX_TOTAL_INSTRUCTIONS) {
                 globalLimitReached = true
                 break
             }
-
-            val state = task.state
             val location = state.location
             val fileOffset = location.fileOffset
             if (fileOffset !in prgBytes.indices) {
@@ -632,7 +817,8 @@ internal object NesControlFlowAnalyzer {
                 ConsoleRomAnalyzer.formatOperand(mode, lo, hi, location.address), target, fallthrough
             )
             work.instructions[instruction.key] = instruction
-            totalInstructions++
+            // Count physical instructions once, not repeated executions under different states.
+            if (decodedInstructionKeys.add(instruction.key)) totalInstructions++
             addDataAndHardwareReference(instruction, state)
 
             val writeAddress = if (mnemonic in storeMnemonics || mnemonic in rmwMnemonics) {
@@ -701,7 +887,9 @@ internal object NesControlFlowAnalyzer {
                                     nextCpu.copy(pushedBytes = pushed.dropLast(2)))))
                             work.endReasons.add("RTS computed jump recovered from two known stack bytes (common RTS trampoline pattern).")
                         } else {
-                            work.endReasons.add("RTS return")
+                            val recovered = recoverJumpTableTargets(task.functionId, location, nextMapper, nextCpu)
+                            if (recovered == 0) work.endReasons.add("RTS return")
+                            else work.endReasons.add("RTS also exposed a heuristic table-dispatch path.")
                             addReturnEffect(task.functionId, nextMapper, nextCpu)
                         }
                     }
@@ -726,7 +914,13 @@ internal object NesControlFlowAnalyzer {
                                 ))
                             }
                         }
-                        work.endReasons.add("Indirect JMP pointer 0x" + hex(pointer, 4) + " could not be resolved from known RAM or mapped ROM bytes.")
+                        val recovered = recoverJumpTableTargets(task.functionId, location, nextMapper, nextCpu)
+                        if (recovered == 0) {
+                            work.endReasons.add(
+                                "Indirect JMP pointer 0x" + hex(pointer, 4) +
+                                    " could not be resolved; no strong indexed jump-table candidate was found."
+                            )
+                        }
                     }
                 }
                 mnemonic == "JMP" -> {
@@ -814,7 +1008,18 @@ internal object NesControlFlowAnalyzer {
         )
     }
 
-    fun writeReports(result: Result, outputDirectory: File, prgBytes: ByteArray) {
+    fun uniqueInstructionCount(result: Result): Int =
+        result.functions.asSequence()
+            .flatMap { it.instructions.asSequence() }
+            .distinctBy { it.key }
+            .count()
+
+    fun writeReports(
+        result: Result,
+        outputDirectory: File,
+        prgBytes: ByteArray,
+        ramSymbols: Map<Int, NesRamSymbolDatabase.Symbol> = emptyMap()
+    ) {
         if (!outputDirectory.exists() && !outputDirectory.mkdirs()) {
             error("Could not create NES analysis report folder.")
         }
@@ -825,8 +1030,11 @@ internal object NesControlFlowAnalyzer {
             out.appendLine("PRG banks scanned: " + result.bankCount)
             out.appendLine("PRG bytes scanned: " + result.scannedBytes)
             out.appendLine("Detected functions: " + result.functions.size)
+            out.appendLine("Unique reachable instructions: " + uniqueInstructionCount(result))
+            out.appendLine("Function-local instruction references: " + result.functions.sumOf { it.instructions.size })
             out.appendLine("Call edges: " + result.callEdges.size)
             out.appendLine("Control-flow edges: " + result.flowEdges.size)
+            out.appendLine("Recovered jump-table candidate edges: " + result.flowEdges.count { it.kind.startsWith("JUMP_TABLE_") })
             out.appendLine("Resolved PRG bank writes: " + result.bankSwitches.size)
             out.appendLine("ROM data references: " + result.dataReferences.size)
             out.appendLine()
@@ -927,6 +1135,7 @@ internal object NesControlFlowAnalyzer {
             }
 
             val asciiCandidates = mutableListOf<String>()
+            val asciiCandidateByteKeys = HashSet<Int>()
             var bank = 0
             while (bank < result.bankCount && asciiCandidates.size < 500) {
                 val bankStart = bank * BANK_16K
@@ -945,6 +1154,9 @@ internal object NesControlFlowAnalyzer {
                             offset++
                         }
                         if (bytes.length >= 4) {
+                            for (candidateOffset in start until offset) {
+                                asciiCandidateByteKeys.add(bankStart + candidateOffset)
+                            }
                             val cpuBase = if (result.bankCount == 1 || bank == result.bankCount - 1) 0xC000 else 0x8000
                             asciiCandidates.add(
                                 "bank" + bank + "+0x" + hex(start, 4) +
@@ -962,6 +1174,7 @@ internal object NesControlFlowAnalyzer {
             }
 
             val pointerTableCandidates = mutableListOf<String>()
+            val pointerTableByteKeys = HashSet<Int>()
             result.dataReferences.filter { it.kind.contains("INDEXED") }
                 .distinctBy { it.targetBank.toString() + ":" + it.targetOffset }
                 .forEach { reference ->
@@ -990,6 +1203,9 @@ internal object NesControlFlowAnalyzer {
                         local += 2
                     }
                     if (valid >= 2) {
+                        for (tableOffset in start until minOf(local, end)) {
+                            pointerTableByteKeys.add(reference.targetBank * BANK_16K + tableOffset)
+                        }
                         pointerTableCandidates.add(
                             "bank" + reference.targetBank + "+0x" + hex(start, 4) +
                                 " referenced at bank" + reference.sourceBank + " 0x" +
@@ -998,12 +1214,32 @@ internal object NesControlFlowAnalyzer {
                     }
                 }
 
+            val classifiedByteKeys = LinkedHashSet<Int>().apply {
+                addAll(codeBytes)
+                addAll(dataBytes.keys)
+                addAll(asciiCandidateByteKeys)
+                addAll(pointerTableByteKeys)
+            }
+            val classifiedUniqueBytes = classifiedByteKeys.count { it in 0 until result.scannedBytes }
+            val unknownBytes = (result.scannedBytes - classifiedUniqueBytes).coerceAtLeast(0)
+            val coveragePercent = if (result.scannedBytes == 0) 0.0
+                else classifiedUniqueBytes * 100.0 / result.scannedBytes
+            val uniqueInstructions = uniqueInstructionCount(result)
+            val jumpTableEdgeCount = result.flowEdges.count { it.kind.startsWith("JUMP_TABLE_") }
+
             out.appendLine("DecompileKIX · NES CODE / DATA CLASSIFICATION")
+            out.appendLine("Unique reachable instructions: " + uniqueInstructions)
             out.appendLine("Reachable instruction bytes: " + codeBytes.size)
             out.appendLine("Referenced, non-code candidate bytes: " + dataBytes.size)
             out.appendLine("ASCII text candidates (capped at 500): " + asciiCandidates.size)
+            out.appendLine("ASCII candidate bytes: " + asciiCandidateByteKeys.size)
             out.appendLine("Possible indexed pointer tables (capped at 500): " + pointerTableCandidates.size)
-            out.appendLine("Unreached bytes are UNKNOWN, not automatically called data.")
+            out.appendLine("Possible pointer-table bytes: " + pointerTableByteKeys.size)
+            out.appendLine("Recovered indirect jump-table target edges: " + jumpTableEdgeCount)
+            out.appendLine("Classified bytes (unique union; heuristic categories): " + classifiedUniqueBytes)
+            out.appendLine("Unreached / unclassified bytes: " + unknownBytes)
+            out.appendLine("Approximate classified coverage: " + String.format(Locale.ROOT, "%.2f%%", coveragePercent))
+            out.appendLine("Coverage is a union of code/data/text/table candidates; candidates may be false positives.")
             out.appendLine()
             out.appendLine("ROM DATA REFERENCES")
             result.dataReferences.distinctBy {
@@ -1039,10 +1275,10 @@ internal object NesControlFlowAnalyzer {
             out.appendLine("POSSIBLE_POINTER_TABLE: indexed-read bytes contain multiple little-endian values matching known code addresses; candidate only, not proof.")
             out.appendLine("ASCII_TEXT_CANDIDATE: at least four printable bytes outside known reachable instruction bytes.")
             out.appendLine("UNREACHED_UNKNOWN: no proof of code or data. It may be a jump table, graphics-like bytes, code behind an indirect jump, or unused content.")
-            out.appendLine("CHR-ROM and other extracted assets remain binary files; they are never fed into the 6502 instruction decoder.")
+            out.appendLine("CHR-ROM remains available as chr-rom.bin and is additionally decoded into palette-neutral 2bpp PNG tile atlases.")
         }
 
-        writeSymbolHeader(result, outputDirectory)
+        writeSymbolHeader(result, outputDirectory, ramSymbols)
         annotateAssemblyListing(File(outputDirectory, "nes-prg-disassembly.asm"), result)
         val parts = File(outputDirectory, "nes-asm-parts")
         if (parts.isDirectory) {
@@ -1058,6 +1294,8 @@ internal object NesControlFlowAnalyzer {
             out.appendLine("  \"bankCount\": " + result.bankCount + ",")
             out.appendLine("  \"functionCount\": " + result.functions.size + ",")
             out.appendLine("  \"callCount\": " + result.callEdges.size + ",")
+            out.appendLine("  \"uniqueInstructionCount\": " + uniqueInstructionCount(result) + ",")
+            out.appendLine("  \"jumpTableCandidateCount\": " + result.flowEdges.count { it.kind.startsWith("JUMP_TABLE_") } + ",")
             out.append("  \"entries\": [")
             result.entries.forEachIndexed { index, entry ->
                 if (index > 0) out.append(",")
@@ -1111,7 +1349,11 @@ internal object NesControlFlowAnalyzer {
         }
     }
 
-    private fun writeSymbolHeader(result: Result, outputDirectory: File) {
+    private fun writeSymbolHeader(
+        result: Result,
+        outputDirectory: File,
+        ramSymbols: Map<Int, NesRamSymbolDatabase.Symbol>
+    ) {
         val ramAddresses = LinkedHashSet<Int>()
         result.functions.forEach { function ->
             function.instructions.forEach { instruction ->
@@ -1125,13 +1367,17 @@ internal object NesControlFlowAnalyzer {
                 if (base in 0x0000..0x07FF) ramAddresses.add(base and 0x07FF)
             }
         }
+        ramSymbols.keys.forEach { ramAddresses.add(it and 0x07FF) }
         val names = hardwareNames()
         File(outputDirectory, "nes-hardware-symbols.h").writeText(buildString {
-            appendLine("/* DecompileKIX · NES 2A03 / PPU / APU register symbols */")
+            appendLine("/* DecompileKIX · NES 2A03 / PPU / APU and game RAM symbols */")
             names.forEach { (address, name) ->
                 appendLine("#define " + name + " ((uint16_t)0x" + hex(address, 4) + ")")
             }
-            ramAddresses.sorted().forEach { address ->
+            ramSymbols.toSortedMap().forEach { (address, symbol) ->
+                appendLine("#define " + symbol.name + " ((uint16_t)0x" + hex(address, 4) + ")")
+            }
+            ramAddresses.sorted().filter { it !in ramSymbols.keys }.forEach { address ->
                 appendLine("#define NES_RAM_" + hex(address, 4) + " ((uint16_t)0x" + hex(address, 4) + ")")
             }
         }, Charsets.UTF_8)
@@ -1139,15 +1385,53 @@ internal object NesControlFlowAnalyzer {
         File(outputDirectory, "nes-symbol-map.txt").writeText(buildString {
             appendLine("DecompileKIX · NES SYMBOL MAP")
             appendLine("Hardware register names are exact documented aliases.")
-            appendLine("RAM labels are address-derived placeholders; their game-specific meaning is not inferred.")
+            appendLine("Unmapped RAM addresses retain neutral address-derived labels.")
+            appendLine("Named RAM entries are analyst hints or project-local overrides; verify them against the current ROM.")
             appendLine()
             names.forEach { (address, name) ->
                 appendLine("0x" + hex(address, 4) + "  " + name)
             }
             appendLine()
             appendLine("REFERENCED RAM")
-            ramAddresses.sorted().forEach { address ->
+            ramSymbols.toSortedMap().forEach { (address, symbol) ->
+                appendLine("0x" + hex(address, 4) + "  " + symbol.name + "  [" + symbol.confidence + "]  " + symbol.description)
+            }
+            ramAddresses.sorted().filter { it !in ramSymbols.keys }.forEach { address ->
                 appendLine("0x" + hex(address, 4) + "  NES_RAM_" + hex(address, 4))
+            }
+        }, Charsets.UTF_8)
+
+        val ramUsage = LinkedHashMap<Int, MutableList<String>>()
+        result.functions.forEach { function ->
+            function.instructions.forEach { instruction ->
+                val lo = instruction.bytes.getOrNull(1) ?: return@forEach
+                val hi = instruction.bytes.getOrElse(2) { 0 }
+                val base = when (instruction.mode) {
+                    "zp", "zpx", "zpy", "indx", "indy" -> lo
+                    "abs", "abx", "aby", "ind" -> lo or (hi shl 8)
+                    else -> -1
+                }
+                if (base in 0x0000..0x07FF) {
+                    val access = if (instruction.mnemonic in storeMnemonics || instruction.mnemonic in rmwMnemonics) "WRITE" else "READ"
+                    ramUsage.getOrPut(base and 0x07FF) { mutableListOf() }.add(instruction.mnemonic + ":" + access)
+                }
+            }
+        }
+        File(outputDirectory, "nes-ram-inference.txt").writeText(buildString {
+            appendLine("DecompileKIX · NES GAME RAM ACCESS / ROLE CANDIDATES")
+            appendLine("Access-pattern labels are heuristics, not proof of source-level variable meaning.")
+            ramUsage.toSortedMap().forEach { (address, uses) ->
+                val writes = uses.count { it.endsWith(":WRITE") }
+                val reads = uses.count { it.endsWith(":READ") }
+                val operations = uses.map { it.substringBefore(':') }.toSet()
+                val role = when {
+                    operations.any { it == "INC" || it == "DEC" } -> "COUNTER_CANDIDATE"
+                    operations.any { it == "CMP" || it == "CPX" || it == "CPY" || it == "BIT" } -> "STATE_OR_FLAG_CANDIDATE"
+                    else -> "UNCLASSIFIED_RAM_VALUE"
+                }
+                val symbol = ramSymbols[address]?.name ?: "NES_RAM_" + hex(address, 4)
+                appendLine("0x" + hex(address, 4) + "  " + symbol + "  role=" + role +
+                    "  reads=" + reads + "  writes=" + writes + "  ops=" + operations.sorted().joinToString(","))
             }
         }, Charsets.UTF_8)
     }
