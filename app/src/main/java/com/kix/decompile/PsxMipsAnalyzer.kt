@@ -32,6 +32,12 @@ internal object PsxMipsAnalyzer {
     private data class CallEdge(val from: Long, val target: Long, val caller: Long)
     private data class FlowEdge(val from: Long, val to: Long?, val kind: String)
     private data class OverlayEvent(val address: Long, val caller: Long, val api: String, val note: String)
+    private data class DiscStringReference(
+        val functionAddress: Long,
+        val instructionAddress: Long,
+        val register: Int,
+        val fileName: String
+    )
 
     private val registerNames = arrayOf(
         "zero","at","v0","v1","a0","a1","a2","a3",
@@ -374,7 +380,7 @@ internal object PsxMipsAnalyzer {
         )
         onProgress?.invoke("Writing call graph and overlay reports", expandedInstructions, MAX_REACHABLE_INSTRUCTIONS)
         writeCallGraph(outputDirectory, functions, functionNames, callEdges)
-        writeOverlayEvents(outputDirectory, bytes, functions, functionNames, callEdges, sourceRole)
+        writeOverlayEvents(outputDirectory, bytes, loadAddress, functions, functionNames, callEdges, sourceRole)
         writePsyqMap(outputDirectory, signatureScan, symbols, functionNames)
         writeControlFlowJson(
             outputDirectory, functions, functionNames, callEdges, flowEdges,
@@ -394,6 +400,9 @@ internal object PsxMipsAnalyzer {
             out.appendLine("Control-flow edges: " + flowEdges.size)
             out.appendLine("Branch delay slot addresses: " + delaySlots.size)
             out.appendLine("Unreferenced prologue candidates: " + prologueCandidates)
+            out.appendLine("PC0 / direct JAL / PsyQ-rooted functions: " + functions.values.count { work ->
+                work.roots.any { it.contains("PC0") || it.startsWith("JAL from") || it.contains("PsyQ signature") }
+            })
             out.appendLine("PsyQ signatures loaded: " + signatureScan.patternCount)
             out.appendLine("PsyQ signature matches: " + signatureScan.matches)
             out.appendLine()
@@ -652,7 +661,7 @@ internal object PsxMipsAnalyzer {
                 index++
                 continue
             }
-            out.append("L_").append(hex(instruction.address)).appendLine(":")
+            out.append("L_").append(hex(instruction.address)).appendLine(": ;")
             if (instruction.flow != FlowKind.NONE) {
                 val fallthrough = (instruction.address + 8L) and ADDRESS_MASK
                 when (instruction.flow) {
@@ -880,40 +889,87 @@ internal object PsxMipsAnalyzer {
     private fun writeOverlayEvents(
         output: File,
         bytes: ByteArray,
+        loadAddress: Long,
         functions: Map<Long, FunctionWork>,
         names: Map<Long, String>,
         calls: Set<CallEdge>,
         sourceRole: String
     ) {
-        val loaderApis = setOf("LoadExec", "Exec", "Load", "CdRead", "CdReadSync", "CdSearchFile", "CdReadFile", "StSetStream")
+        val loaderApis = setOf(
+            "LoadExec", "Exec", "Load", "CdRead", "CdReadSync",
+            "CdSearchFile", "CdReadFile", "StSetStream"
+        )
+        val stringReferences = findDiscFileStringReferences(bytes, loadAddress, functions)
+        val referencesByFunction = stringReferences.groupBy { it.functionAddress }
         val events = mutableListOf<OverlayEvent>()
+
         calls.forEach { edge ->
-            val api = names[edge.target] ?: return@forEach
-            val loader = loaderApis.firstOrNull { api.equals(it, true) || api.startsWith(it + "_", true) }
-                ?: return@forEach
-            events.add(OverlayEvent(edge.from, edge.caller, loader,
-                "Loader is statically referenced. File, destination buffer and byte count may be runtime-derived."))
+            val apiName = names[edge.target]
+            val loader = apiName?.let { api ->
+                loaderApis.firstOrNull { api.equals(it, true) || api.startsWith(it + "_", true) }
+            }
+            val referencedNames = referencesByFunction[edge.caller]
+                ?.map { it.fileName }?.distinct().orEmpty()
+            when {
+                loader != null -> events.add(
+                    OverlayEvent(
+                        edge.from, edge.caller, loader,
+                        "Direct call to a signature-identified loader. File/destination/size arguments may still be runtime-derived."
+                    )
+                )
+                referencedNames.isNotEmpty() -> events.add(
+                    OverlayEvent(
+                        edge.from, edge.caller, "UNNAMED_CALL_CANDIDATE",
+                        "This function references executable/data filename string(s) and makes a direct call, but the callee has no verified PsyQ loader name. This is a heuristic, not proof of a file load."
+                    )
+                )
+            }
         }
-        val fileNames = findDiscFileStrings(bytes)
+
         File(output, "psx-overlay-events.txt").bufferedWriter(Charsets.UTF_8).use { out ->
             out.appendLine("DecompileKIX · PS1 DISC / OVERLAY LOAD CANDIDATES")
             out.appendLine("Analyzed source: " + sourceRole)
             out.appendLine("Static analysis only; game code is never executed.")
-            if (events.isEmpty()) out.appendLine("No call to a signature-identified CD/EXEC loader was found.")
+            out.appendLine("Filename pointer references: " + stringReferences.size)
+            if (events.isEmpty()) {
+                out.appendLine("No signature-identified loader call or filename-plus-call heuristic was found.")
+            }
             events.forEach { event ->
                 out.append("LOAD_EVENT candidate @0x").append(hex(event.address))
                     .append(" caller=").append(names[event.caller] ?: ("sub_" + hex(event.caller)))
                     .append(" api=").appendLine(event.api)
                 out.appendLine("  " + event.note)
-                fileNames.forEach { out.appendLine("  disk filename candidate: " + it) }
+                referencesByFunction[event.caller].orEmpty().distinctBy { it.fileName }.forEach { ref ->
+                    out.append("  filename xref: ").append(ref.fileName)
+                        .append(" via ").append("$").append(registerNames[ref.register])
+                        .append(" at 0x").append(hex(ref.instructionAddress)).appendLine()
+                }
             }
+
             out.newLine()
-            out.appendLine("DISC FILENAME STRINGS")
-            if (fileNames.isEmpty()) out.appendLine("No recognizable .EXE/.OVL/.BIN/.DAT/.IRX/.STR filenames were found.")
-            else fileNames.forEach { out.appendLine("- " + it) }
+            out.appendLine("DISC FILENAME STRINGS AND REFERENCES")
+            val allStrings = findDiscFileStrings(bytes)
+            if (allStrings.isEmpty()) {
+                out.appendLine("No recognizable .EXE/.OVL/.BIN/.DAT/.IRX/.STR/.SEQ filenames were found.")
+            } else {
+                allStrings.forEach { name ->
+                    val refs = stringReferences.filter { it.fileName.equals(name, true) }
+                    out.append("- ").append(name)
+                    if (refs.isEmpty()) out.appendLine("  [embedded string; no pointer reference recovered]")
+                    else {
+                        out.appendLine()
+                        refs.forEach { ref ->
+                            out.append("    ").append(names[ref.functionAddress] ?: ("sub_" + hex(ref.functionAddress)))
+                                .append(" @0x").append(hex(ref.instructionAddress))
+                                .append(" uses $").append(registerNames[ref.register]).appendLine()
+                        }
+                    }
+                }
+            }
             out.newLine()
             out.appendLine("Function source colors: MAIN executable = GREEN; separately analyzed overlay candidate = ORANGE.")
             out.appendLine("Headerless overlays still need a load address; recover it from loader arguments or game-specific metadata.")
+            out.appendLine("A filename xref does not prove that the file is opened or loaded. Runtime-dependent arguments and indirect calls may remain unresolved.")
         }
     }
 
@@ -921,6 +977,87 @@ internal object PsxMipsAnalyzer {
         val text = bytes.toString(Charsets.ISO_8859_1)
         val pattern = Regex("(?i)[A-Z0-9_./\\\\-]{2,48}\\.(?:EXE|OVL|OVR|BIN|DAT|IRX|STR|SEQ)(?:;1)?")
         return pattern.findAll(text).map { it.value }.distinct().take(300).toList()
+    }
+
+    private fun findDiscFileStringReferences(
+        bytes: ByteArray,
+        loadAddress: Long,
+        functions: Map<Long, FunctionWork>
+    ): List<DiscStringReference> {
+        val text = bytes.toString(Charsets.ISO_8859_1)
+        val pattern = Regex("(?i)[A-Z0-9_./\\\\-]{2,48}\\.(?:EXE|OVL|OVR|BIN|DAT|IRX|STR|SEQ)(?:;1)?")
+        val stringsByAddress = LinkedHashMap<Long, String>()
+        pattern.findAll(text).take(300).forEach { match ->
+            val address = (loadAddress + match.range.first.toLong()) and ADDRESS_MASK
+            stringsByAddress[address and 0x1FFF_FFFFL] = match.value
+        }
+        if (stringsByAddress.isEmpty()) return emptyList()
+
+        val refs = LinkedHashMap<String, DiscStringReference>()
+        functions.values.forEach { function ->
+            val constants = HashMap<Int, Long>()
+            function.instructions.values.sortedBy { it.address }.forEach { instruction ->
+                val word = instruction.word
+                val uimm = word and 0xFFFFL
+                val rs = instruction.rs
+                val rt = instruction.rt
+                val rd = instruction.rd
+                var destination = -1
+                var value: Long? = null
+                when (instruction.mnemonic) {
+                    "lui" -> {
+                        destination = rt
+                        value = (uimm shl 16) and ADDRESS_MASK
+                    }
+                    "ori" -> {
+                        destination = rt
+                        value = constants[rs]?.let { (it or uimm) and ADDRESS_MASK }
+                    }
+                    "addiu" -> {
+                        destination = rt
+                        value = constants[rs]?.let { (it + instruction.immediate.toLong()) and ADDRESS_MASK }
+                    }
+                    "addu", "add" -> {
+                        destination = rd
+                        val left = constants[rs]
+                        val right = constants[rt]
+                        if (left != null && right != null) value = (left + right) and ADDRESS_MASK
+                    }
+                    "subu", "sub" -> {
+                        destination = rd
+                        val left = constants[rs]
+                        val right = constants[rt]
+                        if (left != null && right != null) value = (left - right) and ADDRESS_MASK
+                    }
+                    else -> {
+                        destination = when (instruction.mnemonic) {
+                            "lb", "lbu", "lh", "lhu", "lwl", "lw", "lwr",
+                            "slti", "sltiu", "andi", "xori", "mfc0", "mfc2", "cfc2",
+                            "lwc0", "lwc1", "lwc2", "lwc3" -> rt
+                            "sll", "srl", "sra", "sllv", "srlv", "srav",
+                            "mfhi", "mflo", "and", "or", "xor", "nor",
+                            "slt", "sltu" -> rd
+                            else -> -1
+                        }
+                    }
+                }
+                if (destination >= 0) {
+                    constants.remove(destination)
+                    if (value != null) constants[destination] = value
+                }
+
+                constants.forEach { (register, constant) ->
+                    val fileName = stringsByAddress[constant and 0x1FFF_FFFFL] ?: return@forEach
+                    val key = function.address.toString() + ":" + instruction.address.toString() +
+                        ":" + register.toString() + ":" + fileName.lowercase(Locale.ROOT)
+                    refs.putIfAbsent(
+                        key,
+                        DiscStringReference(function.address, instruction.address, register, fileName)
+                    )
+                }
+            }
+        }
+        return refs.values.toList()
     }
 
     private fun writePsyqMap(
