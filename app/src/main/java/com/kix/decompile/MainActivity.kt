@@ -262,21 +262,52 @@ private fun DecompileKixApp(
                                     }
                                 }
 
-                            extension in setOf("ISO", "IMG", "MDF", "NRG") ||
+                            extension in setOf("ISO", "IMG", "MDF", "NRG", "CUE") ||
                                 (extension == "BIN" && Iso9660Engine.supports(inputFile)) -> {
                                 val isoMessage = Iso9660Engine.inspectAndExtract(inputFile, File(outputRoot, "iso9660"))
                                 val extractedRoot = File(outputRoot, "iso9660/files")
                                 val vuMessage = Ps2VuMicroAnalyzer.scanDirectory(extractedRoot, File(outputRoot, "ps2-vu"))
-                                val psxExecutables = if (extractedRoot.isDirectory) {
+                                val bootRelativePath = File(outputRoot, "iso9660/boot-entry.txt")
+                                    .takeIf { it.isFile }
+                                    ?.readText(Charsets.UTF_8)
+                                    ?.trim()
+                                    ?.takeIf { it.isNotBlank() }
+                                val bootExecutable = bootRelativePath?.let { relative ->
+                                    val root = extractedRoot.canonicalFile
+                                    val candidate = File(root, relative.replace('/', File.separatorChar)).canonicalFile
+                                    candidate.takeIf { candidate.toPath().startsWith(root.toPath()) && ConsoleRomAnalyzer.supports(candidate) }
+                                }
+                                val discoveredExecutables = if (extractedRoot.isDirectory) {
                                     extractedRoot.walkTopDown()
                                         .filter { it.isFile && ConsoleRomAnalyzer.supports(it) }
-                                        .take(8).toList()
+                                        .take(16).toList()
                                 } else emptyList()
+                                val psxExecutables = buildList {
+                                    bootExecutable?.let { add(it) }
+                                    discoveredExecutables
+                                        .filter { candidate ->
+                                            bootExecutable == null ||
+                                                runCatching { candidate.canonicalFile != bootExecutable.canonicalFile }.getOrDefault(true)
+                                        }
+                                        .take(7)
+                                        .forEach { add(it) }
+                                }
                                 val psxMessages = psxExecutables.mapIndexed { index, executable ->
-                                    ConsoleRomAnalyzer.analyze(executable, File(outputRoot, "console-rom/psx-$index")) { stage, current, total ->
+                                    val isBootExecutable = bootExecutable != null &&
+                                        runCatching { executable.canonicalFile == bootExecutable.canonicalFile }.getOrDefault(false)
+                                    val role = if (isBootExecutable) {
+                                        "MAIN_EXECUTABLE / SYSTEM.CNF BOOT"
+                                    } else {
+                                        "DISC_EXECUTABLE / OVERLAY CANDIDATE"
+                                    }
+                                    ConsoleRomAnalyzer.analyze(
+                                        executable,
+                                        File(outputRoot, "console-rom/psx-$index"),
+                                        sourceRole = role
+                                    ) { stage, current, total ->
                                         activity?.runOnUiThread {
-                                            analysisMessage = if (total > 0 && stage.contains("Tracing")) {
-                                                "$stage · $current / $total states"
+                                            analysisMessage = if (total > 0) {
+                                                "$stage · $current / $total"
                                             } else stage
                                         }
                                     }
@@ -704,7 +735,7 @@ private fun ProjectDetails(
         File(project.folderPath, "input").listFiles()?.firstOrNull { it.isFile }
     }
     val canDecompile = extension in setOf("APK", "DEX", "AAB", "APKS", "XAPK", "JAR", "ZIP")
-    val canAnalyzeIso = extension in setOf("ISO", "IMG", "MDF", "NRG") ||
+    val canAnalyzeIso = extension in setOf("ISO", "IMG", "MDF", "NRG", "CUE") ||
         (extension == "BIN" && importedInput?.let { Iso9660Engine.supports(it) } == true)
     val canAnalyzeElf = extension in setOf("ELF", "SO", "IRX", "PRX", "O") ||
         (extension == "BIN" && importedInput?.let { ElfAnalyzer.supports(it) } == true)
@@ -763,7 +794,7 @@ private fun ProjectDetails(
         if (canAnalyzeIso) {
             EngineActionCard(
                 title = "ISO 9660 · Disc inspector",
-                description = "Read the volume descriptor and directory tree, identify SYSTEM.CNF / BOOT2 metadata, detect IRX modules, and extract disc files without overwriting existing files.",
+                description = "Read ISO/BIN/CUE (2048 or 2352-byte sectors), parse SYSTEM.CNF, prioritize the PS1 BOOT executable, identify PS2 BOOT2/IRX data, and extract disc files.",
                 buttonText = "Inspect & extract ISO",
                 busyText = "Scanning disc image...",
                 busy = isDecompiling,
@@ -784,8 +815,8 @@ private fun ProjectDetails(
         }
         if (canAnalyzeConsole) {
             EngineActionCard(
-                title = "NES / PS1 · Console analyzer",
-                description = "Analyze NES Mapper banks, follow PRG bank writes, indirect jumps and RTS trampolines, map code/data candidates, label PPU/APU registers, and inspect PS-X EXE files.",
+                title = "PS1 / NES · Console analyzer",
+                description = "PS-X EXE: start from PC0, decode MIPS R3000A/GTE, trace JAL and branch delay slots, detect functions, PsyQ signatures and disc overlay candidates. Existing NES analysis remains available.",
                 buttonText = "Analyze console ROM / EXE",
                 busyText = "Analyzing console file...",
                 busy = isDecompiling,
@@ -1295,7 +1326,7 @@ private fun ToolsScreen() {
         ToolCard(Icons.Filled.Android, "APK / DEX", "JADX: Java source and Android resource decompilation", "ACTIVE · ON DEVICE", Mint)
         ToolCard(Icons.Filled.Memory, "PS2 ELF / VU", "R5900 + MMI, VU0 Macro and VIF MPG VU Micro extraction with raw binary exports", "ACTIVE · ON DEVICE", Sky)
         ToolCard(Icons.Filled.DiscFull, "ISO / Disk image", "ISO 9660 tree, PS1 BOOT / PS2 BOOT2 metadata, IRX inventory and extraction", "ACTIVE · ON DEVICE", Violet)
-        ToolCard(Icons.Filled.Code, "NES / PlayStation 1", "iNES / NES 2.0 mapper and 6502 analysis, plus PS-X EXE R3000A disassembly", "ACTIVE · ON DEVICE", Mint)
+        ToolCard(Icons.Filled.Code, "PlayStation 1", "PS-X EXE PC0/GP0, MIPS R3000A + GTE, branch delay slots, PsyQ signatures and overlay analysis", "ACTIVE · ON DEVICE", Mint)
         ToolCard(Icons.Filled.Archive, "Archives & data", "ZIP inspection and structured file extraction", "BASIC IMPORT", Amber)
         Card(colors = CardDefaults.cardColors(containerColor = Panel), shape = RoundedCornerShape(16.dp)) {
             Row(Modifier.padding(15.dp), verticalAlignment = Alignment.CenterVertically) {
