@@ -633,8 +633,6 @@ internal object NesPseudoCDecompiler {
         if (mode == "acc") return "cpu->a"
         val raw = operandValue(operand)
         return when (mode) {
-            "indx" -> "nes_read_indirect_x(cpu, 0x${hex(raw.toLong(), 2)})"
-            "indy" -> "nes_read_indirect_y(cpu, 0x${hex(raw.toLong(), 2)})"
             else -> "nes_read8(cpu, ${addressExpression(mode, operand)})"
         }
     }
