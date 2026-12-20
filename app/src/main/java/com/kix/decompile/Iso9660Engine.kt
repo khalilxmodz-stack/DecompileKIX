@@ -180,14 +180,7 @@ object Iso9660Engine {
                 try {
                     FileOutputStream(destination).use { out ->
                         for (extent in entry.extents) {
-                            var remaining = extent.size
-                            raf.seek(layout.offset(extent.lba))
-                            while (remaining > 0) {
-                                val amount = minOf(buffer.size.toLong(), remaining).toInt()
-                                val count = raf.read(buffer, 0, amount)
-                                if (count <= 0) throw IllegalStateException("Unexpected end of image while extracting ${entry.path}")
-                                out.write(buffer, 0, count)
-                                remaining -= count.toLong()
+                            copyLogicalExtent(raf, layout, extent, out, buffer) { count ->
                                 extractedBytes += count.toLong()
                             }
                         }
@@ -390,8 +383,7 @@ object Iso9660Engine {
             var consumed = 0L
             while (consumed < extent.size) {
                 val amount = minOf(BLOCK_SIZE.toLong(), extent.size - consumed).toInt()
-                val blockOffset = layout.offset(extent.lba) + consumed
-                val bytes = readAt(raf, blockOffset, amount)
+                val bytes = readLogicalRange(raf, layout, extent, consumed, amount)
                 var cursor = 0
                 while (cursor < bytes.size) {
                     val recordLength = bytes[cursor].toInt() and 0xff
@@ -472,9 +464,63 @@ object Iso9660Engine {
     private fun extentFits(raf: RandomAccessFile, layout: Layout, extent: Extent): Boolean {
         if (extent.lba < 0 || extent.size < 0) return false
         return runCatching {
-            val start = layout.offset(extent.lba)
-            start <= raf.length() && extent.size <= raf.length() - start
+            if (extent.size == 0L) return@runCatching layout.offset(extent.lba) <= raf.length()
+            val blockCount = (extent.size + BLOCK_SIZE - 1L) / BLOCK_SIZE
+            val bytesInLastBlock = extent.size - (blockCount - 1L) * BLOCK_SIZE
+            val lastBlockStart = layout.offset(extent.lba + blockCount - 1L)
+            val end = lastBlockStart + bytesInLastBlock
+            end >= lastBlockStart && end <= raf.length()
         }.getOrDefault(false)
+    }
+
+    /** Reads a byte range from ISO logical file data while skipping raw-sector headers. */
+    private fun readLogicalRange(
+        raf: RandomAccessFile,
+        layout: Layout,
+        extent: Extent,
+        logicalOffset: Long,
+        length: Int
+    ): ByteArray {
+        require(logicalOffset >= 0 && length >= 0 &&
+            logicalOffset <= extent.size && length.toLong() <= extent.size - logicalOffset
+        ) { "Logical ISO read is outside the file extent." }
+        val result = ByteArray(length)
+        var written = 0
+        while (written < length) {
+            val logicalPosition = logicalOffset + written.toLong()
+            val blockIndex = logicalPosition / BLOCK_SIZE
+            val inBlock = (logicalPosition % BLOCK_SIZE).toInt()
+            val amount = minOf(length - written, BLOCK_SIZE - inBlock)
+            val physicalOffset = layout.offset(extent.lba + blockIndex) + inBlock
+            readAt(raf, physicalOffset, amount).copyInto(result, written)
+            written += amount
+        }
+        return result
+    }
+
+    /** Copies one ISO extent in logical 2048-byte chunks, honoring 2352-byte raw-sector stride. */
+    private fun copyLogicalExtent(
+        raf: RandomAccessFile,
+        layout: Layout,
+        extent: Extent,
+        output: java.io.OutputStream,
+        buffer: ByteArray,
+        onBytesCopied: (Int) -> Unit
+    ) {
+        var copied = 0L
+        while (copied < extent.size) {
+            val blockIndex = copied / BLOCK_SIZE
+            val inBlock = (copied % BLOCK_SIZE).toInt()
+            val amount = minOf(
+                (extent.size - copied).coerceAtMost(Int.MAX_VALUE.toLong()).toInt(),
+                BLOCK_SIZE - inBlock
+            )
+            raf.seek(layout.offset(extent.lba + blockIndex) + inBlock)
+            raf.readFully(buffer, 0, amount)
+            output.write(buffer, 0, amount)
+            copied += amount.toLong()
+            onBytesCopied(amount)
+        }
     }
 
     private fun readEntryPrefix(
@@ -489,7 +535,7 @@ object Iso9660Engine {
         for (extent in entry.extents) {
             if (written >= size || !extentFits(raf, layout, extent)) break
             val amount = minOf((size - written).toLong(), extent.size).toInt()
-            val data = readAt(raf, layout.offset(extent.lba), amount)
+            val data = readLogicalRange(raf, layout, extent, 0L, amount)
             data.copyInto(result, written)
             written += amount
         }
