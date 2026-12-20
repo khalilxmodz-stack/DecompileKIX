@@ -1099,9 +1099,11 @@ internal object NesControlFlowAnalyzer {
             it.targetBank.toString() + ":" + it.targetOffset
         }.toSet()
         val rowPattern = Regex("^(bank\\d+)\\+([0-9A-Fa-f]{4})(\\s{2,}.*)$")
+        val statusSuffix = Regex("\\s+; \\[(REACHABLE_CODE|REFERENCED_DATA_CANDIDATE|UNREACHED_UNKNOWN)\\]$")
         val lines = file.readLines(Charsets.UTF_8)
         file.writeText(buildString {
-            lines.forEach { line ->
+            lines.forEach { originalLine ->
+                val line = originalLine.replace(statusSuffix, "")
                 val match = rowPattern.matchEntire(line)
                 if (match == null) appendLine(line)
                 else {
