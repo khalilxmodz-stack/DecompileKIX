@@ -392,10 +392,14 @@ internal object NesControlFlowAnalyzer {
                 "AND" -> if (instruction.mode == "imm") a = if (a != null) a and (value ?: 0) else null
                 "ORA" -> if (instruction.mode == "imm") a = if (a != null) a or (value ?: 0) else null
                 "EOR" -> if (instruction.mode == "imm") a = if (a != null) a xor (value ?: 0) else null
-                "ADC", "SBC", "PLA" -> a = if (instruction.mnemonic == "PLA") stack.lastOrNull() else null
+                "ADC", "SBC" -> a = null
                 "PHA" -> stack = (stack + a).takeLast(16)
                 "PHP" -> stack = (stack + null).takeLast(16)
-                "PLA", "PLP" -> if (stack.isNotEmpty()) stack = stack.dropLast(1)
+                "PLA" -> {
+                    a = stack.lastOrNull()
+                    if (stack.isNotEmpty()) stack = stack.dropLast(1)
+                }
+                "PLP" -> if (stack.isNotEmpty()) stack = stack.dropLast(1)
             }
 
             if (instruction.mnemonic in storeMnemonics) {
