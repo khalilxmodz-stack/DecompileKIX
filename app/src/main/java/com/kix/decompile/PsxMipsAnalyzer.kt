@@ -252,7 +252,7 @@ internal object PsxMipsAnalyzer {
                                     delaySlots.add(next)
                                     flowEdges.add(FlowEdge(pc, next, "RETURN_DELAY_SLOT"))
                                 }
-                                work.endReasons.add("jr $ra return (delay slot included).")
+                                work.endReasons.add("jr \$ra return (delay slot included).")
                                 break
                             }
                             FlowKind.INDIRECT_JUMP -> {
