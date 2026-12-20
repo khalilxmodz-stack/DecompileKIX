@@ -653,7 +653,10 @@ internal object PsxMipsAnalyzer {
         fun emitDelaySlot(instruction: Instruction) {
             val delayAddress = (instruction.address + 4L) and ADDRESS_MASK
             val delay = byAddress[delayAddress]
-            if (delay != null && emitted.add(delayAddress)) {
+            if (delay != null) {
+                // Emit the slot inline for this control transfer, but do not mark
+                // its address globally emitted: another path may branch directly
+                // to that word, where it must also have a normal instruction label.
                 out.append("    /* R3000 delay slot: 0x").append(hex(delayAddress)).appendLine(" */")
                 out.append("    ").append(renderBasicOperation(delay)).appendLine()
             }
