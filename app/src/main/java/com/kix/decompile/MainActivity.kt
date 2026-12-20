@@ -269,6 +269,8 @@ private fun DecompileKixApp(
 
                             extension in setOf("ISO", "IMG", "MDF", "NRG", "CUE") ||
                                 (extension == "BIN" && Iso9660Engine.supports(inputFile)) -> {
+                                val ps2VuEligible = File(outputRoot, "ps2-vu-eligible.txt")
+                                ps2VuEligible.delete()
                                 val isoMessage = Iso9660Engine.inspectAndExtract(inputFile, File(outputRoot, "iso9660"))
                                 val extractedRoot = File(outputRoot, "iso9660/files")
                                 val bootRelativePath = File(outputRoot, "iso9660/boot-entry.txt")
@@ -309,6 +311,10 @@ private fun DecompileKixApp(
                                     "PS2 VU Micro Mode skipped: PS-X EXE detected. This project is using the PS1 R3000A analyzer only."
                                 } else {
                                     ps1DiscMarker.delete()
+                                    ps2VuEligible.writeText(
+                                        "No PS-X EXE was detected. PS2 VU extraction is available for this disc project.\n",
+                                        Charsets.UTF_8
+                                    )
                                     Ps2VuMicroAnalyzer.scanDirectory(extractedRoot, File(outputRoot, "ps2-vu"))
                                 }
                                 val psxMessages = psxExecutables.mapIndexed { index, executable ->
@@ -389,12 +395,17 @@ private fun DecompileKixApp(
                                     ?.any { ConsoleRomAnalyzer.supportsPsxExecutable(it) } == true
                                 if (hasPsxExecutable) {
                                     File(outputRoot, "ps1-disc-detected.txt").writeText(
-                                        "PS1 disc detected. PS2 VU Micro Mode is not applicable.\\n",
+                                        "PS1 disc detected. PS2 VU Micro Mode is not applicable.\n",
                                         Charsets.UTF_8
                                     )
+                                    File(outputRoot, "ps2-vu-eligible.txt").delete()
                                     "PS2 VU Micro Mode skipped: PS-X EXE detected. Use the PS1 R3000A analyzer."
                                 } else {
                                     File(outputRoot, "ps1-disc-detected.txt").delete()
+                                    File(outputRoot, "ps2-vu-eligible.txt").writeText(
+                                        "No PS-X EXE was detected in the extracted image.\n",
+                                        Charsets.UTF_8
+                                    )
                                     Ps2VuMicroAnalyzer.scanDirectory(extractedRoot, File(outputRoot, "ps2-vu"))
                                 }
                             }
@@ -773,8 +784,8 @@ private fun ProjectDetails(
     val canDisassemble = canAnalyzeElf &&
         importedInput?.let { ElfAnalyzer.supportsDisassembly(it) } == true
     val canAnalyzeConsole = importedInput?.let { ConsoleRomAnalyzer.supports(it) } == true
-    val isPs1DiscProject = File(project.folderPath, "output/ps1-disc-detected.txt").isFile
-    val canExtractVuMicro = canAnalyzeElf || (canAnalyzeIso && !isPs1DiscProject)
+    val ps2VuEligible = File(project.folderPath, "output/ps2-vu-eligible.txt").isFile
+    val canExtractVuMicro = canAnalyzeElf || (canAnalyzeIso && ps2VuEligible)
     val sourceFiles = remember(project.folderPath, refreshToken) {
         listSourceFiles(File(project.folderPath, "output/jadx/sources"))
     }
