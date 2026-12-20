@@ -178,7 +178,9 @@ internal object NesPseudoCDecompiler {
                 }
                 val asm = renderFunctionAssembly(function, friendly)
                 File(functionRoot, stem + ".asm").writeText(asm, Charsets.UTF_8)
-                writer.append(asm.trimEnd()).appendLine().newLine()
+                writer.append(asm.trimEnd())
+                writer.newLine()
+                writer.newLine()
             }
         }
 
