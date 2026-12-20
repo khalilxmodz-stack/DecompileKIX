@@ -2,7 +2,7 @@
 
 DecompileKIX is an Android reverse-engineering workspace. Each imported file gets an isolated project, the original is preserved in `input/`, and analysis engines write output under `output/`.
 
-## Current features (0.8.0)
+## Current features (0.9.0)
 
 - Modern dark Jetpack Compose interface and Android document-picker import.
 - Isolated project folder and persistent metadata for each imported file.
@@ -11,7 +11,7 @@ DecompileKIX is an Android reverse-engineering workspace. Each imported file get
 - ISO 9660 inspection and extraction, including SYSTEM.CNF / BOOT2 and IRX inventory.
 - ELF32 / ELF64 metadata, segments, sections, symbols and CRC analysis.
 - **PS2 VU Micro Mode**: VIF MPG candidate extraction, paired Upper/Lower VU disassembly and retained raw microprogram binaries.
-- **NES iNES / NES 2.0**: header/mapper analysis, trainer/PRG/CHR extraction, preserved raw linear Assembly, reset/NMI/IRQ-rooted control-flow analysis, reachable function discovery, branch/basic-block maps, call graph, per-function/per-bank Assembly and pseudo-C.
+- **NES iNES / NES 2.0**: mapper-aware PRG control-flow analysis (NROM, CNROM, UxROM, MMC1, MMC3, AxROM), indirect-JMP and RTS-trampoline recovery when state is known, code/data/text/pointer-table candidate maps, PPU/APU/RAM symbols, function-oriented C/ASM, and raw Assembly preservation.
 - **PS1 / PS2 MIPS pseudo-C**: readable instruction-level C-like lifting alongside the original Assembly listing.
 - **PlayStation 1 PS-X EXE**: executable header/load-map analysis and R3000A/MIPS32 Assembly listing.
 - Compact Capstone MIPS libraries are built for `armeabi-v7a` and `arm64-v8a` (these are app CPU ABIs, not the ELF target architecture).
@@ -22,20 +22,26 @@ Workspace: `/storage/emulated/0/decompileKIX/FILES/`.
 
 The scanner searches raw PS2 ELF/disc files and extracted disc contents for VIF `MPG` (0x4A) upload candidates. It reads the following NUM × 8-byte microinstruction payload (NUM=0 means 256), retains each accepted payload as a raw `.bin`, and emits paired Upper/Lower VU Assembly in `output/ps2-vu/`. VIF0 versus VIF1 routing is marked unresolved when the DMA/VIF context is unavailable. Candidate scoring is heuristic; this is not a complete DMA-chain emulator and unknown opcodes remain raw.
 
-## NES output, Assembly and pseudo-C
+## NES mapper-aware control-flow, data map and C output (0.9.0)
 
-NES output is split into compact `nes-asm-parts/` files (each part covers up to 2 KiB of PRG data), with `nes-assembly-index.txt` as the index. `nes-pseudocode.c` lifts common 6502 operations into an abstract CPU/bus model. It is not original source recovery: mapper state, PPU/APU behavior, interrupts, undocumented instructions and code/data boundaries still need manual analysis.
+The NES analyzer starts at NMI/RESET/IRQ vectors and tracks an abstract 6502 state through branches and calls. PRG windows are resolved through mapper registers rather than by cloning a $8000-$BFFF target into every bank.
 
-## NES control-flow and function analysis (0.8.0)
+- NROM and CNROM use fixed PRG mapping.
+- UxROM / Mapper 2 tracks the switchable 16 KiB bank at $8000-$BFFF and the fixed upper bank at $C000-$FFFF.
+- MMC1 tracks serial control/PRG register writes and its four PRG modes.
+- MMC3 tracks R6/R7 plus PRG mode at 8 KiB granularity.
+- AxROM tracks 32 KiB bank selection.
+- Unsupported mapper models are left unresolved instead of producing duplicate speculative functions. Indexed or unknown-value mapper writes are also treated conservatively.
 
-NES analysis now keeps two complementary views:
+Known-RAM and mapped-ROM pointer reads can resolve indirect JMPs. The analyzer also attempts the common push-address / RTS trampoline when both stack bytes are statically known. These are bounded abstract interpretations, not a full NES CPU or mapper emulator. Dynamic code, unknown register values, self-modifying code, interrupts and complex jump tables can still be unresolved.
 
-- nes-prg-disassembly.asm and nes-asm-parts/ preserve the full linear byte sweep as a reference, including bytes that were not reachable from an entry point.
-- nes-function-report.txt, nes-control-flow.txt, nes-control-flow.json, and nes-call-graph.txt describe detected entry points, reachable functions, basic-block starts, direct branches, and JSR call relationships.
-- nes-pseudocode.c is the reachable function-oriented C-like output. nes-pseudocode-linear.c keeps the previous broad linear lift for comparison.
-- nes-functions/ stores each detected function as its own .c and .asm file. nes-pseudocode-bank-XX.c and nes-reachable-bank-XX.asm group the reachable code by PRG bank.
+The code/data report distinguishes REACHABLE_CODE, REFERENCED_DATA_CANDIDATE, ASCII_TEXT_CANDIDATE, possible pointer tables, and UNREACHED_UNKNOWN. Text and pointer-table classifications are heuristics; unknown bytes are never silently declared to be data. CHR-ROM and extracted assets remain binary data and are not fed into the 6502 decoder.
 
-The traversal starts from NMI, RESET and IRQ/BRK vectors, follows direct conditional branches, absolute JMP, JSR and ordinary fall-through instructions, and ends functions at RTS/RTI/BRK/KIL or unresolved indirect jumps. It does not guess indirect JMP targets. Switched 0x8000-0xBFFF windows are reported as candidate bank mappings; mapper-register writes, runtime bank state, PPU/APU behavior, interrupt timing, and embedded data/code ambiguity are not fully emulated. The analyzer reduces false decoding of unreachable data, but does not guarantee perfect code/data separation for every cartridge.
+The annotated nes-prg-disassembly.asm marks reachable code and referenced-data candidates. The first unannotated listing is preserved as nes-prg-disassembly.raw.asm. Split bank Assembly remains available in nes-asm-parts/.
+
+Structured output includes nes-function-report.txt, nes-control-flow.txt, nes-call-graph.txt, nes-bank-switches.txt, nes-data-map.txt, nes-control-flow.json, and nes-symbol-map.txt. PPU/APU registers use documented names such as NES_PPUSTATUS and NES_APU_STATUS; referenced zero-page/RAM addresses get address-based aliases such as NES_RAM_0324 without claiming to know their game-specific meaning.
+
+The C output is reorganized around detected functions and basic blocks. nes-pseudocode.h holds one shared set of declarations and inline 6502 helpers; nes-pseudocode.c, nes-pseudocode-bank-XX.c, and nes-functions/ provide whole-program, per-bank and per-function views. Common arithmetic, bitwise, compare, shift, stack and flag operations are emitted as direct C expressions/helpers rather than string-dispatched ALU calls. Normal fall-through no longer emits a goto to the immediately following instruction. Unofficial or unsupported opcodes remain explicitly marked and retain their original Assembly bytes. The output is still an instruction-level C lift, not the original Contra source or a complete, standalone emulator.
 
 ## PlayStation 1 and PS2 pseudo-C
 
