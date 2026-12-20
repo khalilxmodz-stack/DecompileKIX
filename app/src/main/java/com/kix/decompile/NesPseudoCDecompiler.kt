@@ -631,10 +631,7 @@ internal object NesPseudoCDecompiler {
     private fun valueExpression(mode: String, operand: String): String {
         if (mode == "imm") return "0x${hex(operandValue(operand).toLong(), 2)}"
         if (mode == "acc") return "cpu->a"
-        val raw = operandValue(operand)
-        return when (mode) {
-            else -> "nes_read8(cpu, ${addressExpression(mode, operand)})"
-        }
+        return "nes_read8(cpu, ${addressExpression(mode, operand)})"
     }
 
     private fun addressExpression(mode: String, operand: String): String {
