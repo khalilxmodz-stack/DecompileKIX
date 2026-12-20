@@ -595,7 +595,7 @@ private fun HomeScreen(
                     ) {
                         androidx.compose.material3.Icon(Icons.Filled.UploadFile, null, modifier = Modifier.size(19.dp))
                         Spacer(Modifier.width(9.dp))
-                        Text(if (importing) "Importing file..." else "Choose a file", fontWeight = FontWeight.Bold)
+                        Text(if (importing) "Importing files..." else "Choose file(s)", fontWeight = FontWeight.Bold)
                     }
                 }
             }
@@ -799,7 +799,7 @@ private fun ProjectDetails(
         if (canAnalyzeIso) {
             EngineActionCard(
                 title = "ISO 9660 · Disc inspector",
-                description = "Read ISO/BIN/CUE (2048 or 2352-byte sectors), parse SYSTEM.CNF, prioritize the PS1 BOOT executable, identify PS2 BOOT2/IRX data, and extract disc files.",
+                description = "Read ISO/BIN/CUE (2048 or 2352-byte sectors), parse SYSTEM.CNF and prioritize the PS1 BOOT executable. For CUE, select its BIN track file(s) together with the sheet.",
                 buttonText = "Inspect & extract ISO",
                 busyText = "Scanning disc image...",
                 busy = isDecompiling,
