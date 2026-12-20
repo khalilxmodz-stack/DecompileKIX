@@ -29,6 +29,7 @@ internal object PsyqSignatureDatabase {
 
     private data class Pattern(
         val objectName: String,
+        val functionName: String,
         val signature: IntArray,
         val anchorOffset: Int,
         val anchorKey: Long,
@@ -61,7 +62,8 @@ internal object PsyqSignatureDatabase {
                 for (index in 0 until entries.length()) {
                     if (patterns.size >= MAX_SIGNATURES) break
                     val entry = entries.optJSONObject(index) ?: continue
-                    val signatureText = entry.optString("sig", "")
+                    val signatureText = entry.optString("sig", entry.optString("signature", ""))
+                    val functionName = entry.optString("name", "").trim()
                     val rawTokens = signatureText.trim().split(Regex("\\s+")).filter { it.isNotBlank() }
                     if (rawTokens.size < 8 || rawTokens.size > image.size) continue
                     val signature = IntArray(rawTokens.size) { position ->
@@ -83,10 +85,14 @@ internal object PsyqSignatureDatabase {
                             labels.add(Label(name, labelOffset))
                         }
                     }
-                    if (labels.isEmpty()) continue
+                    // Many PsyQ packs put the exported routine name in the record's
+                    // top-level "name" field and leave "labels" empty. Keep that entry:
+                    // it is the most useful function name for a matched library routine.
+                    if (labels.isEmpty() && !isUsefulFunctionName(functionName)) continue
                     patterns.add(
                         Pattern(
-                            file.nameWithoutExtension + ":" + entry.optString("name", "OBJ"),
+                            file.nameWithoutExtension + ":" + functionName.ifBlank { "anonymous" },
+                            functionName,
                             signature, anchorOffset, anchorKey, labels
                         )
                     )
@@ -113,6 +119,11 @@ internal object PsyqSignatureDatabase {
                     if (!matches(image, base, pattern.signature)) return@forEach
                     val matchId = pattern.objectName + "@" + base
                     if (!matched.add(matchId)) return@forEach
+                    val baseAddress = (loadAddress + base.toLong()) and 0xFFFF_FFFFL
+                    if (isUsefulFunctionName(pattern.functionName)) {
+                        symbols.putIfAbsent(baseAddress, pattern.functionName)
+                        functionEntries.putIfAbsent(baseAddress, pattern.functionName)
+                    }
                     val entryLabels = pattern.labels
                     entryLabels.forEach { label ->
                         val address = (loadAddress + base.toLong() + label.offset.toLong()) and 0xFFFF_FFFFL
@@ -127,6 +138,17 @@ internal object PsyqSignatureDatabase {
         }
 
         return ScanResult(symbols, functionEntries, patterns.size, matched.size, sourceFiles)
+    }
+
+    private fun isUsefulFunctionName(name: String): Boolean {
+        val value = name.trim()
+        if (!value.matches(Regex("[A-Za-z_][A-Za-z0-9_.$@]{1,63}"))) return false
+        return !value.equals("OBJ", true) &&
+            !value.equals("UNKNOWN", true) &&
+            !value.equals("ANONYMOUS", true) &&
+            !value.startsWith("sub_", true) &&
+            !value.startsWith("loc_", true) &&
+            !value.startsWith("text_", true)
     }
 
     private fun findAnchor(signature: IntArray): Int? {
